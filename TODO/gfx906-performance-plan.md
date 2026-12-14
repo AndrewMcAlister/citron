@@ -22,25 +22,25 @@ At a glance:
   memory work, and Windows/build hardening. No speculative-decoding work is
   scheduled.
 
-The running no-draft server is the live service and must be left alone while
-this plan is prepared:
+The running no-draft server is the live service (`citron`, managed by NSSM) and
+must be left alone outside an approved maintenance window:
 
 ```text
-PID 3620
-ruby bin/citron --listen 8080 --model D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf --context-size 65536 --gpu 0
+Service citron, PID 3160
+"C:\Ruby34-x64\bin\ruby.exe" bin/citron --listen "127.0.0.1:8080" --model "D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf" --context-size 65536 --gpu 0
 http://127.0.0.1:8080/
 ```
 
 Experiments that need the whole GPU require a maintenance window. Stop and
-restart the server only with the owner's approval, and restore exactly the
-command above (no `--draft`) when the experiment is finished.
+restart the service only with the owner's approval, and restore the exact
+configuration above (no `--draft`) when the experiment is finished.
 
 ## Current baseline
 
-Measured on the working tree before this plan was written. The tree already
-contains the uncommitted gfx906 port: cooperative-matrix detection and
-fallbacks, wave64-safe reductions, a 32-row prompt path, and Windows build and
-memory-mapping changes.
+Measured on the working tree before this plan was written. The gfx906 port
+(cooperative-matrix detection and fallbacks, wave64-safe reductions, a 32-row
+prompt path, and Windows build and memory-mapping changes) is committed as
+checkpoint `0901f1eb6555837ff85ff9b13a032db622e70853`.
 
 | Metric | Value | Notes |
 | --- | ---: | --- |
@@ -365,7 +365,7 @@ sampling settings, and output limit for every revision.
 These are local, outside the Git checkout unless noted. Do not delete anything
 during this planning task.
 
-- **Live server:** leave PID 3620 and the no-draft 64K command untouched.
+- **Live server:** leave service `citron` (PID 3160) and the no-draft 64K configuration untouched outside an approved maintenance window.
 - **DFlash2 artifacts:** `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-BF16.gguf`
   and `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-Q8_0.gguf` are unused by the live
   server. Retain them until the plan closes, then remove only with explicit
@@ -391,7 +391,7 @@ during this planning task.
 | 2026-12-14 | Park DFlash2 | Verifier batch cost dominates on gfx906; greedy output differs |
 | 2026-12-14 | Park Qwen4 MTP | No Citron MTP path; port cost high and shares verifier bottleneck |
 | 2026-12-14 | Focus on ordinary prefill/decode | Largest available gain without speculative complexity |
-| Pending | Commit the gfx906 port as a checkpoint | Clean baseline before performance changes |
+| 2026-12-14 | Commit the gfx906 port as checkpoint `0901f1e` | Clean baseline before performance changes |
 
 ## Open questions
 
