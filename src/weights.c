@@ -1,8 +1,13 @@
 #include <stdint.h>
 #include <omp.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include "weights.h"
 
 // Store 32 blocks of 32 weights as sixteen planes of packed FP16 pairs.
@@ -19,11 +24,27 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
 }
 
 // File-backed embedding rows share the OS page cache with the model loader.
+#ifdef _WIN32
+void *citron_map_weights(int fd, size_t bytes) {
+    intptr_t os = _get_osfhandle(fd);
+    if (os == -1) return NULL;
+    HANDLE mapping = CreateFileMappingA((HANDLE)os, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!mapping) return NULL;
+    void *base = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
+    CloseHandle(mapping);
+    return base;
+}
+void citron_unmap_weights(void *base, size_t bytes) {
+    (void)bytes;
+    UnmapViewOfFile(base);
+}
+#else
 void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
 void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+#endif
 
 int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch) {
@@ -31,6 +52,9 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
     if (!decode && type != GGML_TYPE_F32) return -1;
     size_t stride = ggml_row_size(type, cols);
     for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+#ifdef _WIN32
+    (void)prefetch;
+#else
     if (prefetch && count > 1) {
         // Let independent file reads overlap before consuming a speculative block.
         size_t page_size = (size_t)getpagesize();
@@ -40,6 +64,7 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
             madvise((void *)page, row - page + stride, MADV_WILLNEED);
         }
     }
+#endif
     int threads = omp_get_max_threads();
     if (threads > 8) threads = 8;
     #pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256 && (size_t)count*cols >= 262144)

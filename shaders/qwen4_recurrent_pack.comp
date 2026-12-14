@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 #include "private_words.glsl"
@@ -21,7 +22,7 @@ void main() {
         float g=uintBitsToFloat(w[p.gate+token*p.gate_stride+head*128+c]);
         precise float norm=x[i]*inv*uintBitsToFloat(private_words[p.weight+c]);
         precise float value=norm*(1.0/(1.0+exp(-g)));
-        float scale=subgroupClusteredMax(abs(value),32)/127.0;
+        float scale=cluster_absmax(value,32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(value/scale));
         int sum=subgroupClusteredAdd(code,32);
         uint q=p.q8+(row*4+c/32)*10;

@@ -1,0 +1,415 @@
+# gfx906 / Qwen4 performance plan
+
+Status: proposed
+Created: 2026-12-14
+Scope: ordinary Qwen4-35B-A3B serving at a 64K context on a Radeon Pro VII
+(gfx906, 32 GB, wave64, Vulkan without `VK_KHR_cooperative_matrix`).
+
+Runtime: Vulkan, not ROCm. Citron's extension links `Vulkan::Vulkan`, its
+shaders are GLSL/SPIR-V, and `--gpu 0` selects a Vulkan physical device. The
+HIP/ROCm toolchain is used only by the optional `rake hip`
+`diagnostics/bench_cu_split.hip` benchmark; it is not part of serving, model
+loading, or the DFlash2 path.
+
+At a glance:
+
+- Ordinary greedy decode on the 35-token smoke prompt is 69.80 tok/s.
+- DFlash2 is parked: its best width was 65.98 tok/s, because verification on
+  gfx906 costs more than the draft saves. Qwen4 MTP is also parked; Citron has
+  no MTP path and it would share the same verifier bottleneck.
+- The next work is an ordinary-path 64K baseline, a cheap prefill-width sweep,
+  gfx906-native tiled matrix kernels, decode profiling/fusion, long-context
+  memory work, and Windows/build hardening. No speculative-decoding work is
+  scheduled.
+
+The running no-draft server is the live service and must be left alone while
+this plan is prepared:
+
+```text
+PID 3620
+ruby bin/citron --listen 8080 --model D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf --context-size 65536 --gpu 0
+http://127.0.0.1:8080/
+```
+
+Experiments that need the whole GPU require a maintenance window. Stop and
+restart the server only with the owner's approval, and restore exactly the
+command above (no `--draft`) when the experiment is finished.
+
+## Current baseline
+
+Measured on the working tree before this plan was written. The tree already
+contains the uncommitted gfx906 port: cooperative-matrix detection and
+fallbacks, wave64-safe reductions, a 32-row prompt path, and Windows build and
+memory-mapping changes.
+
+| Metric | Value | Notes |
+| --- | ---: | --- |
+| GPU | AMD Radeon Pro VII | gfx906, 32 GB, wave64 |
+| Target arenas | 22.828 GiB | includes 21.150 GiB of weights |
+| Model load | 18.263 s | 35-token prompt, batch 32, 65,536 context |
+| Short-prompt prefill | 208.2 tok/s | 34 tokens at batch 32, 0.163 s |
+| Short-prompt prompt eval | 198.6 tok/s | 35 tokens, 0.176 s |
+| Ordinary greedy decode | 69.798 emitted tok/s | 130 emitted tokens after the first |
+| Live server decode | 65.22 tok/s | 14-token request; includes HTTP/request overhead |
+| Live server prefill | 139.42 tok/s | 29-token request |
+
+There is **no 64K-prompt benchmark yet**. The 64K value above is the configured
+context capacity, not the measured prompt length. Establishing a repeatable
+64K baseline is the first task; do not tune against the 35-token run alone.
+
+The 32 GB board has roughly 9 GiB of nominal headroom after the target arenas.
+Use actual arena logs, not nominal capacity, when evaluating larger batches or
+extra state.
+
+Raw evidence for the baseline and DFlash2 tables is in
+`D:\MI50_Tests\temp\citron-spike\`:
+`bench-ordinary.err.log`, `bench-draft-w2.err.log`, `bench-draft-w4.err.log`,
+`bench-draft-w8.err.log`, `bench-draft.err.log`, and `server8080.err.log`.
+These are local experiment logs, not repository fixtures.
+
+## Parked: speculative decoding (DFlash2 and Qwen4 MTP)
+
+Neither option is part of this plan. DFlash2 was built, quantized, loaded, and
+benchmarked; it runs, but it is not used. MTP was inspected but never
+implemented in Citron.
+
+### DFlash2 measurements
+
+Same Radeon Pro VII, same 35-token prompt, Q8_0 drafter (BF16 selector tables),
+confidence cutoff 0.35, target input layers 20, 24, 28, 32 and 36. All rates
+are reported emitted tokens/s; the derived ms/token divides the logged round
+time (inject + verify + commit) by emitted tokens/round and excludes the first
+token.
+
+| Policy | Emitted tok/s | Emitted | Rounds | Accepted | Emitted/round | Draft ms | Verify ms | ms/token* |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 69.80 | 130 | — | — | 1.000 | — | ~14.33 | 14.33 |
+| DFlash2 width 2 | 65.98 | 116 | 66 | 50/62 | 1.742 | 3.225 | 23.136 | 15.14 |
+| DFlash2 width 4 | 55.60 | 108 | 50 | 59/143 | 2.140 | 4.688 | 33.751 | 17.97 |
+| DFlash2 width 8, fixed | 37.41 | 108 | 49 | 60/267 | 2.184 | 7.869 | 50.437 | 26.71 |
+| DFlash2 width 8, adaptive | 43.41 | 108 | 49 | 60/150 | 2.184 | 8.175 | 42.068 | 23.02 |
+
+`accepted` is the logged accepted/proposed count. The width-8 adaptive row is
+the default adaptive policy; the width-8 fixed row used cutoff verification.
+The generated texts were not identical (see point 4 below), so these rates are
+a throughput comparison, not a quality comparison.
+
+### Why DFlash2 is parked
+
+1. **The verifier batch is too expensive without cooperative matrix.** On
+   gfx906 the verifier takes the generic batch/tile kernels. Its cost rises
+   from 23.1 ms at width 2 to 33.8 ms at width 4 and 50.4 ms at width 8, while
+   an ordinary one-row target pass costs about 14.3 ms. The saved target passes
+   do not repay the wider verifier.
+2. **Acceptance is too low to amortize that cost.** The runs emitted only
+   1.74–2.18 tokens per round. At width 2, the round time would need to fall
+   below roughly 25 ms just to match ordinary decode at the observed
+   acceptance. It is currently 26.4 ms.
+3. **The adaptive policy is not calibrated for gfx906.** It reduced some
+   windows, but the best adaptive result (43.4 tok/s) was still below both
+   ordinary decode and fixed width 2. Its cost model and thresholds were
+   developed for a cooperative-matrix GPU.
+4. **Greedy output was not identical to ordinary decode.** The ordinary run
+   emitted 130 tokens; the DFlash2 runs emitted 108–116, with different
+   continuations. The cause has not been isolated. Likely candidates are
+   accumulation order or a verifier-path numerical difference, but this must
+   be diagnosed before any speculative path can be called validated on gfx906.
+5. **The expected upside is absent.** Width 2 is already about 5% slower than
+   ordinary decode on this workload; wider and adaptive policies are much
+   worse. A drafter does not help when verification is the bottleneck.
+
+Reopen only if a gfx906-native batch/verifier path makes a width-2 round
+comfortably faster than ~25 ms at the observed acceptance, and only after
+greedy output is restored to ordinary-decode parity. Even a future re-enable
+should be measured on the 64K workload, not on the 35-token prompt.
+
+### Why Qwen4 MTP is parked
+
+The local target GGUF already carries the Qwen4 NextN head:
+`blk.40.nextn.*` tensors and `qwen4exp.nextn_predict_layers = 1`. Citron
+intentionally instantiates only target layers `0..39`, so the head is not
+loaded by the normal graph.
+
+Citron's `--draft` path is hard-wired to DFlash2: passing the MTP GGUF fails
+with `KeyError: key not found: "dflash.target_layers"`. The vendored
+llama.cpp does have a Qwen4 MTP implementation
+(`llama_model_qwen4exp::graph_mtp` and `--spec-type draft-mtp`), but that is a
+separate runtime, not Citron.
+
+Porting MTP would require a new draft graph, state/KV handling for the NextN
+block, proposal validation and rollback, and likely reuse of the same verifier
+machinery that is currently too slow on gfx906. It therefore shares DFlash2's
+fundamental cost problem and has a higher implementation cost. Keep it parked.
+If MTP is ever reconsidered, first measure llama.cpp's `draft-mtp` on this
+board and compare it with ordinary decode; do not port it into Citron before
+that comparison shows a real gain.
+
+If DFlash2 is ever reopened, the order is: gfx906-native verifier batch kernels,
+then a width-2 / confidence sweep, then a gfx906-specific adaptive cost model.
+Drafter shader or quantization work is not worth doing before the verifier
+round is cheaper than ordinary decode. An MTP prototype comes after that, not
+before it. None of these follow-ups is scheduled.
+
+## Improvement backlog
+
+Ordered by expected value per unit of work. Each item has a gate; do not merge
+a change that fails its gate just to accumulate code.
+
+### P0 — Checkpoint and establish a 64K baseline
+
+1. Verify the current uncommitted gfx906 port with the existing diagnostics
+   (`check-tile-matvec`, `check-qwen4-selection`, `check-projection`,
+   `check-moe`, `check-prompt-cycle`, and the reference-logits comparison).
+2. Commit the gfx906 port as a separate checkpoint before performance work, so
+   every later measurement has a clean comparison point.
+3. Add a fixed 64K prompt and record ordinary prefill/decode with profiling on
+   and off. Use the same prompt and sampling seeds for every later experiment.
+4. Record target arenas, peak context memory, wall time, and output hash in the
+   TODO notes. Three runs per setting; report median and spread.
+
+Gate: a baseline that another run can reproduce within about 3%, with a saved
+prompt hash and logs.
+
+### P1 — gfx906-native prompt and verification matrix kernels
+
+Without cooperative matrix, the following hot paths fall back to generic
+implementations: `qwen4_dense_wmma`, `qwen4_backbone_wmma`,
+`qwen4_routed_wmma`, `qwen4_small_wmma`, `qwen4_iq4_matrix_prompt`,
+`qwen4_q8_matrix_prompt`, and the cooperative sparse-matrix path. The existing
+`qwen4_scores_prompt` and `tile_matvec` show the viable wave64 style: LDS key
+tiles, FP16 pairs, subgroup XOR reductions, and the integer-dot-product
+extension that `citron_create` already requires.
+
+Start with the single largest prompt-stage entry in the 64K profile, not all
+formats at once. Implement a wave64 tiled kernel for that shape, compare its
+output with the generic path at layer boundaries, then extend to the remaining
+formats used by the test model (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`).
+This work also lowers verifier cost, but it is justified by ordinary prefill
+and decode; do not use it as an excuse to re-enable DFlash2.
+
+Gate: 64K prefill at least 20% faster, no decode regression, and reference
+logits within the established tolerance. A smaller win is still useful only if
+it is clean and does not add a second slow path.
+
+
+### P2 — Sweep prefill batch widths on gfx906
+
+`Qwen4.prefill_batch` currently returns 32 for prompts of 4,096 tokens or more
+when cooperative matrix is unavailable. That is the verified width, not a
+measured optimum. The tail planner already has a 32-row fallback, and
+`bin/citron-bench --prefill-batch` can override the width without changing the
+model.
+
+- Sweep 16, 32, 64, and 128 on the fixed 64K prompt. Verify tails (prompt
+  lengths not divisible by the batch) and compare generated output at each
+  width.
+- Record peak arenas and load time. The current 22.8 GiB target footprint
+  leaves room, but a wider batch also grows workspace and KV/indexer scratch.
+- If a wider width is correct but only ties 32, keep 32; the simpler path wins.
+  If 64 or 128 gives a stable prompt gain, make that the gfx906 default and
+  keep 32 as the fallback.
+
+Gate: at least 10% faster 64K prompt processing at a width that also passes
+the output/logit checks, with no decode regression. Otherwise document the
+result and leave the default at 32.
+
+### P3 — Decode path profiling, attention, and dispatch fusion
+
+Decode is about 14.3 ms/token on the short prompt and will be slower at 64K as
+attention and indexer work grows. Profile before changing kernels:
+
+- Run `bin/citron-bench ordinary --profile decode` and collect the per-shader
+  timings. Do the same for `--profile full` and `--profile weights` to separate
+  attention, routing, expert, and output-head costs.
+- Use `bin/citron-bench routes --fetch` to replay real router assignments
+  across workgroup and subgroup sizes. Sweep expert tile sizes and
+  `CITRON_FETCH_THREADS` for gfx906 rather than inheriting RDNA3 choices.
+- Optimize the 64K hot spots first: sparse attention score/value/gather,
+  indexer selection, routed gate/up and down, and the norm/glue dispatches.
+  Candidate changes are wave64-shaped key tiles, fewer barriers, and fusing
+  adjacent norm/prepare operations where the graph already has a single
+  producer/consumer.
+- Tune the reduction trees as a separate exercise: subgroup widths, XOR-shuffle
+  order, cluster sizes for `absmax`, and pooled-score reductions. Keep the
+  accumulation order deterministic so results can be compared bit for bit.
+- Do not remove the `absmax.glsl` workaround. gfx906's driver drops `abs()`
+  when it feeds subgroup max; the XOR-shuffle reduction is deliberate.
+
+Gate: at least 5% decode improvement on the short prompt and 10% at 64K, or a
+smaller win that is consistent across prompts, with byte-identical greedy
+output for a fixed seed and the same prompt. Revert any change that only helps
+a 35-token run.
+
+### P4 — Long-context memory and layout
+
+The 64K window is the production setting, but its actual arena and workspace
+cost has not been separated from the 35-token baseline. Add those measurements
+before changing layouts.
+
+- Log per-graph arena bytes and peak context/KV/indexer usage at 64K.
+- Review `Qwen4PromptGraph.groups` slicing and retry behavior for gfx906. Fewer
+  group splits reduce weight re-reads and extra scratch, but must still fit the
+  Vulkan storage-buffer limit.
+- Tune KV/indexer and checkpoint storage only after the profile shows they are
+  material. Do not change model quantization as a first-line optimization; it
+  confounds every comparison and changes output quality.
+- The whole 21.15 GiB weight set is already resident. Do not spend time on a
+  host-to-device expert-streaming cache; that is not the bottleneck in this
+  configuration. Any extra VRAM is better spent on workspace or a wider prompt
+  batch.
+
+Gate: stable 64K operation with no OOM, no unexplained memory growth across
+requests, and either a measured speed gain or a documented memory reduction.
+
+### P5 — Windows I/O and build hardening
+
+The working tree already adds the Windows Ruby import library, `MapViewOfFile`
+weight mapping, binary stdout for the reference-logits tool, and the
+`cooperative_available` probe. Finish the platform work:
+
+- `citron_gather_rows` currently disables the Linux `madvise(MADV_WILLNEED)`
+  prefetch on Windows. Implement a Windows branch with
+  `PrefetchVirtualMemory` (or an equivalent overlapped-read prefetch), keeping
+  the current behavior when `prefetch` is false. Measure whether it helps the
+  prompt/gather path before keeping it.
+- Verify large `MapViewOfFile` mappings, unmapping, and error handling on the
+  32 GB model. Confirm no handle leaks across repeated loads.
+- Make `absmax.glsl` a tracked source and verify the shader build treats
+  `.glsl` includes as dependencies, so editing it forces recompilation.
+- Add the detected wave size and cooperative-matrix status to the startup log.
+  This makes it obvious when a run accidentally takes a fallback path.
+- Document the Windows build prerequisites and the `RUBY_LIB_HINT`/CMake import
+  library behavior in the README or a TODO note.
+
+Gate: clean rebuild on Windows, shader edits trigger rebuilds, startup logs
+identify gfx906 fallbacks, and no load-time or runtime regression.
+
+### P6 — Validation and performance guardrails
+
+Performance changes are only useful if they preserve the model and the long
+context behavior.
+
+- Run the existing diagnostics after every kernel change:
+  `check-tile-matvec`, `check-qwen4-selection`, `check-projection`,
+  `check-moe`, `check-prompt-cycle`, and `bench-qwen4-verifier`.
+- Keep a 64K reference prompt and compare first-token logits or deterministic
+  greedy output against the P0 baseline. Investigate any divergence before
+  accepting a speedup.
+- Add a small test for `cluster_absmax` across wave64 and any wave32 variant,
+  including negative values and values near the reduction boundary.
+- Record every benchmark with prompt hash, sampling parameters, context size,
+  batch width, driver/runtime versions, and arena output. Report medians, not
+  a single best run.
+- Treat a result as real only if it repeats across at least three runs and is
+  outside the observed run-to-run spread.
+
+Gate: all diagnostics pass, no NaNs or fallback warnings, deterministic output
+on the fixed prompt, and no regression beyond the agreed noise band.
+
+
+## Experiment order
+
+The numbering above reflects the backlog, not the execution order. Run the
+cheap measurements first, then spend implementation time where the profile
+proves the cost.
+
+| Order | Task | Reason | Exit condition |
+| ---: | --- | --- | --- |
+| 1 | P0: checkpoint and 64K baseline | Establishes the comparison and prevents tuning to a short prompt | Reproducible baseline within 3% |
+| 2 | P2: prefill width sweep | No kernel rewrite; may recover prompt throughput immediately | Keep 32 or document a better width |
+| 3 | P1: native gfx906 matrix kernel | Largest expected structural win | Gate met, or stop and document the failed approach |
+| 4 | P3: decode profile and fusions | Decode dominates latency after prefill | Gate met at 64K |
+| 5 | P4: long-context memory/layout | Only worth changing after attention costs are known | Stable 64K and a measured gain |
+| 6 | P5: Windows I/O and build hardening | Removes friction and hidden fallbacks | Clean build and load path |
+| 7 | P6: continuous validation | Prevents silent quality regressions | Every change has parity evidence |
+
+P6 runs alongside every item, not only at the end. Do not start P1 before the
+P0 baseline exists, and do not reopen DFlash2 or MTP while these gates are
+open.
+
+## Measurement recipe
+
+Run benchmarks from a maintenance window with no other GPU workload. The live
+server command above is the production configuration, but benchmark runs use
+the CLI so they can be started and stopped deterministically.
+
+Use the frozen Strata English or Python prompt from `benchmark.md` (65,024
+tokens) or a fixed local 64K-token prompt. Record its hash. With a 65,536
+context, 65,024 prompt tokens plus 128 output tokens fits with room for the
+first generated token.
+
+Suggested first measurements (adjust the prompt path; do not pass `--draft`):
+
+```powershell
+ruby bin/citron-bench ordinary --model D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf `
+  --prompt <fixed-64k-prompt> --context-size 65536 --limit 128 `
+  --temperature 0 --seed 42 --profile full --label gfx906-64k-prefill
+
+ruby bin/citron-bench ordinary --model D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf `
+  --prompt <fixed-64k-prompt> --context-size 65536 --limit 128 `
+  --temperature 0 --seed 42 --profile decode --label gfx906-64k-decode
+```
+
+Repeat the batch sweep with `--prefill-batch 16`, `32`, `64`, and `128`.
+`--label` writes the generated text and log under `build/iterate`; keep those
+files with the measured numbers. For a decode comparison, also run the same
+prompt with a short output limit so startup and first-token costs do not hide
+the steady-state rate.
+
+Do not compare the 35-token prompt and the 64K prompt as if they were the same
+workload. Record prefill and decode separately, and use the same context size,
+sampling settings, and output limit for every revision.
+
+## Artifact retention and cleanup
+
+These are local, outside the Git checkout unless noted. Do not delete anything
+during this planning task.
+
+- **Live server:** leave PID 3620 and the no-draft 64K command untouched.
+- **DFlash2 artifacts:** `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-BF16.gguf`
+  and `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-Q8_0.gguf` are unused by the live
+  server. Retain them until the plan closes, then remove only with explicit
+  approval.
+- **Quantization build:** `D:\citron\deps\llama.cpp\build-quantize\` is a
+  disposable build directory. It can be removed after no further drafter
+  quantization experiment is planned; it is not needed to serve the target.
+- **Spike evidence:** the logs and scripts under
+  `D:\MI50_Tests\temp\citron-spike\` contain the DFlash2 benchmark evidence.
+  Keep them until the baseline is committed, then archive or remove them as a
+  separate cleanup decision.
+- **MTP GGUF:** leave the original file untouched. It was inspected only; do
+  not overwrite it or quantize it in place.
+- **New plan:** `TODO/gfx906-performance-plan.md` should be committed as
+  documentation. No model, generated prompt, or benchmark output belongs in
+  the repository.
+
+## Decision log
+
+| Date | Decision | Reason |
+| --- | --- | --- |
+| 2026-12-14 | Keep the live server on ordinary 64K decode; no drafter | DFlash2 width 2 was 65.98 vs 69.80 tok/s; wider/adaptive worse |
+| 2026-12-14 | Park DFlash2 | Verifier batch cost dominates on gfx906; greedy output differs |
+| 2026-12-14 | Park Qwen4 MTP | No Citron MTP path; port cost high and shares verifier bottleneck |
+| 2026-12-14 | Focus on ordinary prefill/decode | Largest available gain without speculative complexity |
+| Pending | Commit the gfx906 port as a checkpoint | Clean baseline before performance changes |
+
+## Open questions
+
+- Use one fixed prompt or both frozen English and Python prompts for the
+  primary acceptance? Minimum: English; add Python before declaring a win.
+- Which Windows GPU telemetry is reliable on this workstation? Until verified,
+  use arena logs, wall-clock timings, and repeated runs rather than board-wide
+  counters.
+- Do batch widths 64 and 128 handle all 64K tails and sparse-attention window
+  boundaries correctly? The P2 gate answers this.
+- Are there any output differences caused by the current `absmax` workaround at
+  long context? P6 must answer this before the port is considered complete.
+
+## Non-goals
+
+- Re-enabling DFlash2 or porting MTP.
+- Changing model quantization or quality settings as a performance shortcut.
+- Raising the context above 64K.
+- Restarting, reconfiguring, or benchmarking through the live server as part
+  of this planning task.
+

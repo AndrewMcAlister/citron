@@ -3,6 +3,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
 #ifdef STREAM_GATE
 layout(local_size_x=32) in;
 #elif defined(FOUR_ROWS) || defined(SINGLE_GATE)
@@ -96,7 +97,7 @@ void main() {
 #ifndef FOUR_ROWS
     barrier();
     if(thread<32) {
-        float v=activation[lane], scale=subgroupClusteredMax(abs(v),32)/127.0;
+        float v=activation[lane], scale=cluster_absmax(v,32)/127.0;
         int q=scale==0 ? 0 : int(roundEven(v/scale));
         int total=subgroupClusteredAdd(q,32);
         uint dst=p.mid+((gl_WorkGroupID.y*9+slot)*16+chunk)*10, b=uint(q)&255;

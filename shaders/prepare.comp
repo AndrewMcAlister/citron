@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 // One wave prepares a block of 32 input values. A common positive RMS
 // factor commutes with symmetric quantization and can be applied by the
 // consuming projection, after its dot product.
@@ -43,13 +44,20 @@ void execute_token() {
         val*=uintBitsToFloat(w[p.weight+i]);
         w[p.weighted+i]=floatBitsToUint(val);
     } else if(p.weight!=0) {
-        float ss=subgroupAdd(val*val);
+        // The workgroup is 32 lanes even when the native subgroup is 64 wide.
+        // Reduce with shuffles inside the logical 32-lane group so inactive
+        // lanes of a wave64 never contribute to the RMS factor.
+        float ss=val*val;
+        [[unroll]] for(uint off=16;off>0;off/=2) ss+=subgroupShuffleXor(ss,off);
         if(lane==0) w[p.sums+block]=floatBitsToUint(ss);
         val*=uintBitsToFloat(w[p.weight+i]); w[p.weighted+i]=floatBitsToUint(val);
     }
-    float scale=subgroupMax(abs(val))/127.0;
+    float peak=abs(val);
+    [[unroll]] for(uint off=16;off>0;off/=2) peak=max(peak,subgroupShuffleXor(peak,off));
+    float scale=peak/127.0;
     int code=scale==0 ? 0 : int(roundEven(val/scale));
-    int total=subgroupAdd(code);
+    int total=code;
+    [[unroll]] for(uint off=16;off>0;off/=2) total+=subgroupShuffleXor(total,off);
     uint dst=p.qx+10*block;
     if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
     uint bits=uint(code)&255;

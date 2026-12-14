@@ -1,5 +1,10 @@
 #include "llama.h"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +41,9 @@ static bool capture_tensor(ggml_tensor *tensor, bool ask, void *opaque) {
 // Consume llama-debug's little-endian int32 token stream, emit one float32
 // vocabulary vector per token. Both local reference backends are little-endian.
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc != 3 && argc != 5) {
         std::fprintf(stderr, "usage: %s MODEL.gguf TOKENS.bin [CAPTURE_DIR TENSOR_REGEX] > LOGITS.f32\n", argv[0]);
         return 1;

@@ -12,6 +12,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
 uint32_t citron_mapped_bytes(Compute *c);
 void *citron_mapped(Compute *c);
 const char *citron_device_name(Compute *c);
+int citron_cooperative_available(int gpu_index);
 void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);

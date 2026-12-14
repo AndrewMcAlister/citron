@@ -1,0 +1,169 @@
+# Install (or update) Citron as a Windows service using NSSM.
+#
+#   powershell -ExecutionPolicy Bypass -File install-service.ps1
+#   ... -Model D:\Models\model.gguf -ContextSize 65536 -GpuIndex 0 -Port 8080
+#
+# The service runs bin\citron from this directory as LocalSystem, starts on boot,
+# restarts on failure, and writes logs to .\logs. Re-run after a code or model
+# change to reinstall and restart it.
+#
+# Requires Administrator; the script re-launches itself elevated.
+param(
+    [string] $ServiceName      = 'citron',
+    [string] $InstallDir       = '',
+    [string] $Model            = 'D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf',
+    [string] $HostAddress      = '127.0.0.1',
+    [int]    $Port             = 8080,
+    [int]    $ContextSize      = 65536,
+    [int]    $GpuIndex         = 0,
+    [string] $Ruby             = '',
+    [string] $Nssm             = '',
+    [int]    $HealthTimeoutSec = 300
+)
+$ErrorActionPreference = 'Stop'
+
+if (-not $InstallDir) { $InstallDir = $PSScriptRoot }
+$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+$citron     = Join-Path $InstallDir 'bin\citron'
+$native     = Join-Path $InstallDir 'build\citron-native\citron_native.so'
+if (-not (Test-Path -LiteralPath $citron)) { throw "no bin\citron in $InstallDir" }
+if (-not (Test-Path -LiteralPath $native)) { throw "native extension missing: $native (build it first)" }
+if (-not (Test-Path -LiteralPath $Model)) { throw "model not found: $Model" }
+$ui = @(
+    (Join-Path $InstallDir 'deps\llama.cpp\ui\apps\chat\dist\index.html'),
+    (Join-Path $InstallDir 'build\citron-ui\dist\index.html')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $ui) { throw "chat UI not built (run rake chat_ui)" }
+
+function Find-Tool {
+    param([string] $Name, [string[]] $Candidates = @())
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($path in $Candidates) {
+        if ($path -and (Test-Path -LiteralPath $path)) { return $path }
+    }
+    return $null
+}
+
+# --- ruby
+if (-not $Ruby) {
+    $Ruby = Find-Tool 'ruby' @(
+        'C:\Ruby34-x64\bin\ruby.exe',
+        'C:\Ruby32-x64\bin\ruby.exe',
+        'C:\Ruby31-x64\bin\ruby.exe')
+}
+if (-not $Ruby) { throw 'ruby not found. Pass -Ruby <path>' }
+Write-Host "ruby      : $Ruby"
+
+# --- nssm
+if (-not $Nssm) {
+    $Nssm = Find-Tool 'nssm' @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\nssm.exe'),
+        'C:\Program Files\nssm\win64\nssm.exe')
+}
+if (-not $Nssm) {
+    Write-Host 'nssm not found, installing ...'
+    & winget install --id NSSM.NSSM --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+    $Nssm = Find-Tool 'nssm' @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\nssm.exe'),
+        'C:\Program Files\nssm\win64\nssm.exe')
+}
+if (-not $Nssm) { throw 'nssm not found. Install it with: winget install NSSM.NSSM' }
+
+# --- elevate if needed
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) {
+    $argList = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+        '-ServiceName', $ServiceName, '-InstallDir', "`"$InstallDir`"",
+        '-Model', "`"$Model`"", '-HostAddress', $HostAddress, '-Port', $Port,
+        '-ContextSize', $ContextSize, '-GpuIndex', $GpuIndex,
+        '-Ruby', "`"$Ruby`"", '-Nssm', "`"$Nssm`"",
+        '-HealthTimeoutSec', $HealthTimeoutSec
+    )
+    Write-Host 'asking for Administrator rights ...' -ForegroundColor Cyan
+    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $argList
+    exit $p.ExitCode
+}
+
+$logDir = Join-Path $InstallDir 'logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+Start-Transcript -Path (Join-Path $logDir 'install-service.log') -Force | Out-Null
+trap {
+    Write-Host "INSTALL FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace
+    try { Stop-Transcript | Out-Null } catch { }
+    exit 1
+}
+
+$listen = if ($HostAddress -match ':') { "[$HostAddress]:$Port" } else { "${HostAddress}:$Port" }
+$appParameters = "bin/citron --listen `"$listen`" --model `"$Model`" --context-size $ContextSize --gpu $GpuIndex"
+Write-Host "service   : $ServiceName"
+Write-Host "model     : $Model"
+Write-Host "listen    : $listen"
+Write-Host "arguments : $appParameters"
+# --- replace any existing service
+$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($svc) {
+    Write-Host "removing existing service $ServiceName ..."
+    if ($svc.Status -ne 'Stopped') {
+        Stop-Service -Name $ServiceName -Force
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
+    }
+    & $Nssm remove $ServiceName confirm | Out-Null
+    Start-Sleep -Seconds 1
+}
+
+Write-Host "registering $ServiceName ..."
+& $Nssm install $ServiceName $Ruby | Out-Null
+& $Nssm set $ServiceName DisplayName            'Citron server' | Out-Null
+& $Nssm set $ServiceName Description            "Citron OpenAI-compatible server on $listen" | Out-Null
+& $Nssm set $ServiceName AppDirectory           $InstallDir | Out-Null
+& $Nssm set $ServiceName AppParameters          $appParameters | Out-Null
+& $Nssm set $ServiceName Start                  SERVICE_AUTO_START | Out-Null
+& $Nssm set $ServiceName ObjectName             LocalSystem | Out-Null
+& $Nssm set $ServiceName AppStdout              (Join-Path $logDir 'citron.out.log') | Out-Null
+& $Nssm set $ServiceName AppStderr              (Join-Path $logDir 'citron.err.log') | Out-Null
+& $Nssm set $ServiceName AppRotateFiles         1 | Out-Null
+& $Nssm set $ServiceName AppRotateOnline        1 | Out-Null
+& $Nssm set $ServiceName AppRotateBytes         10485760 | Out-Null
+& $Nssm set $ServiceName AppExit Default        Restart | Out-Null
+& $Nssm set $ServiceName AppRestartDelay        5000 | Out-Null
+& $Nssm set $ServiceName AppThrottle            5000 | Out-Null
+& $Nssm set $ServiceName AppStopMethodConsole   20000 | Out-Null
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
+
+Write-Host "starting $ServiceName ..."
+Start-Service -Name $ServiceName
+
+# --- wait for Citron to answer
+$probeHost = if ($HostAddress -in '0.0.0.0', '::') { '127.0.0.1' } else { $HostAddress }
+$probeHost = if ($probeHost -match ':') { "[$probeHost]" } else { $probeHost }
+$deadline = (Get-Date).AddSeconds($HealthTimeoutSec)
+$ready = $false
+$svc = Get-Service -Name $ServiceName
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 2
+    $svc.Refresh()
+    if ($svc.Status -ne 'Running') { break }
+    try {
+        $resp = Invoke-WebRequest "http://${probeHost}:$Port/health" -UseBasicParsing -TimeoutSec 5
+        if ($resp.StatusCode -eq 200) { $ready = $true; break }
+    } catch { }
+}
+
+if (-not $ready) {
+    Write-Warning "service is $($svc.Status); last log lines:"
+    Get-Content (Join-Path $logDir 'citron.err.log') -Tail 30 -ErrorAction SilentlyContinue
+    Get-Content (Join-Path $logDir 'citron.out.log') -Tail 30 -ErrorAction SilentlyContinue
+    throw 'Citron did not answer /health'
+}
+
+Write-Host ''
+Write-Host "service   : $ServiceName ($((Get-Service -Name $ServiceName).Status), automatic)" -ForegroundColor Green
+Write-Host "endpoint  : http://${probeHost}:$Port/"
+Write-Host "logs      : $logDir"
+Write-Host ''
+Stop-Transcript | Out-Null
+

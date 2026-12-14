@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#include "absmax.glsl"
 layout(local_size_x=256) in;
 const uint TILES=4;
 layout(constant_id=0) const uint COMBINE=0;
@@ -55,7 +56,7 @@ void main() {
         if(COMBINE!=0) w[px+base+i]=floatBitsToUint(values[i]);
         float x=values[i]*inv*uintBitsToFloat(w[p.weight+base+i]);
         w[pnormalized+base+i]=floatBitsToUint(x);
-        float scale=subgroupClusteredMax(abs(x),32)/127.0;
+        float scale=cluster_absmax(x,32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(x/scale));
         int total=subgroupClusteredAdd(code,32);
         uint q=pqx+(base+i)/32*10;

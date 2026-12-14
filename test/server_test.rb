@@ -20,6 +20,8 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
+    @telemetry = Citron::Server::Telemetry.new(128)
+    @server.instance_variable_set(:@telemetry, @telemetry)
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
     @server.instance_variable_set(:@cache, @cache)
@@ -47,6 +49,12 @@ class ServerTest < Minitest::Test
       end
     end
     [res.status,res.body]
+  end
+
+  def get(path)
+    res = Response.new(200)
+    @server.handle(Request.new(path, 'GET', nil), res)
+    [res.status, res.body]
   end
 
   def test_request_overrides_server_defaults_for_one_turn
@@ -119,6 +127,62 @@ class ServerTest < Minitest::Test
     assert_match(/prefill 1 tokens .*1 cached; decode 3 tokens/, log)
   end
 
+  def test_slots_expose_live_llama_cpp_counters
+    @telemetry.start(9)
+    @telemetry.prompt_start(6, 3)
+    @telemetry.prompt_progress(4)
+    @telemetry.token
+    status, body = get('/slots')
+    slot = JSON.parse(body).fetch(0)
+    assert_equal 200, status
+    assert slot.fetch('is_processing')
+    assert_equal 9, slot['n_prompt_tokens']
+    assert_equal 4, slot['n_prompt_tokens_processed']
+    assert_equal 1, slot.dig('next_token', 0, 'n_decoded')
+    @telemetry.finish
+    _, body = get('/slots')
+    refute JSON.parse(body).fetch(0).fetch('is_processing')
+  end
+
+  def test_metrics_expose_the_names_ai_monitor_scrapes
+    @telemetry.start(4)
+    @telemetry.prompt_start(4, 0)
+    @telemetry.prompt_progress(4)
+    @telemetry.token
+    status, body = get('/metrics')
+    assert_equal 200, status
+    assert_includes body, 'llamacpp:requests_processing 1'
+    assert_includes body, 'llamacpp:requests_deferred 0'
+    assert_match(/^llamacpp:prompt_tokens_seconds [0-9]+\.[0-9]$/, body)
+    assert_match(/^llamacpp:predicted_tokens_seconds [0-9]+\.[0-9]$/, body)
+  end
+
+  def test_timings_feed_the_live_slot_counters
+    timings = Citron::Server::Timings.new(@telemetry)
+    @telemetry.start(4)
+    timings.start_prompt(4, 0)
+    timings.prompt_progress(2)
+    assert_equal 2, @telemetry.slots.fetch(0).fetch(:n_prompt_tokens_processed)
+    timings.finish_prompt
+    assert_equal 4, @telemetry.slots.fetch(0).fetch(:n_prompt_tokens_processed)
+    timings.record_token
+    assert_equal 1, @telemetry.slots.fetch(0).dig(:next_token, 0, :n_decoded)
+  end
+
+  def test_metrics_average_over_the_scrape_window_and_reset
+    @telemetry.start(4)
+    @telemetry.prompt_start(4, 0)
+    @telemetry.prompt_progress(10)
+    @telemetry.token
+    @telemetry.instance_variable_set(:@scraped, Process.clock_gettime(Process::CLOCK_MONOTONIC) - 2.0)
+    values = @telemetry.metrics
+    assert_in_delta 5.0, values[:prompt_tps], 0.5
+    assert_in_delta 0.5, values[:predicted_tps], 0.1
+    values = @telemetry.metrics
+    assert_equal 0.0, values[:prompt_tps]
+    assert_equal 0.0, values[:predicted_tps]
+  end
+
   def test_prompt_and_function_call
     schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
     tool = JSON.parse(JSON.generate(schema))
@@ -156,6 +220,14 @@ class ServerTest < Minitest::Test
     assert_equal '',reply.dig('choices',0,'message','content')
     assert_equal 1, reply.dig('timings','prompt_n')
     assert_equal 0.0, reply.dig('timings','predicted_per_second')
+  end
+
+  def test_models_alias_matches_v1_models
+    ['/models', '/v1/models'].each do |path|
+      status, body = get(path)
+      assert_equal 200, status
+      assert_equal 'test-model', JSON.parse(body).dig('data', 0, 'id')
+    end
   end
 
   def test_rejects_bad_requests_before_streaming

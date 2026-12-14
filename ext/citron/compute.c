@@ -146,6 +146,14 @@ static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citron_device_name(gpu(ctx)));
 }
 
+static VALUE r_cooperative_available(int argc, VALUE *argv, VALUE self) {
+    VALUE gpu_index;
+    rb_scan_args(argc, argv, "01", &gpu_index);
+    int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
+    if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
+    return citron_cooperative_available(index) ? Qtrue : Qfalse;
+}
+
 static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
     return UINT2NUM(citron_host_table_offset(gpu(ctx)));
 }
@@ -293,6 +301,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "cooperative_available", r_cooperative_available, -1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);

@@ -2,6 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
@@ -106,10 +107,10 @@ void main() {
 #else
         uint output_row=expert ? job : token+t;
 #endif
-        vec2 value;
-        if(width==8) value=subgroupClusteredAdd(sum[t],8);
-        else if(width==16) value=subgroupClusteredAdd(sum[t],16);
-        else value=subgroupClusteredAdd(sum[t],32);
+        // Clusters are width-aligned and never straddle a wave32/64 boundary.
+        // XOR shuffles keep the reduction inside each logical row for both.
+        vec2 value=sum[t];
+        [[unroll]] for(uint off=width/2;off>0;off/=2) value+=subgroupShuffleXor(value,off);
         if(lane==0) {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;

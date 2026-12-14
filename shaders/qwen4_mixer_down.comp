@@ -3,6 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 #include "private_words.glsl"
@@ -61,7 +62,7 @@ void main() {
 
     // Each lane now owns one of the 32 activated channels for its token.
     float x=activated[wave][lane];
-    float scale=subgroupClusteredMax(abs(x),32)/127.0;
+    float scale=cluster_absmax(x,32)/127.0;
     int code=scale==0 ? 0 : int(roundEven(x/scale));
     int total=subgroupClusteredAdd(code,32);
     uint q=p.packed_low+((first+wave)*8+block)*10;

@@ -139,9 +139,13 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
+        // A small device-local BAR heap can be host-visible too. Require the
+        // backing heap to fit before preferring it, or multi-GiB arenas fail
+        // with VK_ERROR_OUT_OF_DEVICE_MEMORY on a 256 MiB aperture.
+        int fits=mem.memoryHeaps[mem.memoryTypes[j].heapIndex].size>=req.size;
         // The resident buffer handles GPU arithmetic. Readback spans also
         // carry tens of KiB of features per accepted token back to the CPU.
-        int score=transfer ? 2*cached + !local : local;
+        int score=(fits ? 8 : 0) + (transfer ? 2*cached + !local : local);
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -160,6 +164,9 @@ fail:
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
     VkResult rc;
+    VkPhysicalDevice best = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties best_props;
+    int best_score = -1;
     do {
         uint32_t count = 0;
         rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
@@ -169,18 +176,40 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
         rc = vkEnumeratePhysicalDevices(instance, &count, devices);
         if (rc == VK_SUCCESS) {
+            const char *want = getenv("CITRON_GPU");
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
-                vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
-                    *gpu = devices[i];
-                    free(devices);
-                    return VK_SUCCESS;
+                VkPhysicalDeviceProperties candidate;
+                vkGetPhysicalDeviceProperties(devices[i], &candidate);
+                /* Prefer the reference RX 7900 XTX when several AMD GPUs are
+                   present, then accept the gfx906 boards used by this port: the
+                   32 GB Radeon Pro VII (MI50-class Vega 20) and MI50. An explicit
+                   gpu index or CITRON_GPU name overrides the preference. */
+                int score = -1;
+                if (candidate.vendorID == 0x1002) {
+                    if (strstr(candidate.deviceName, "7900 XTX")) score = 3;
+                    else if (strstr(candidate.deviceName, "Radeon Pro VII") ||
+                             strstr(candidate.deviceName, "MI50") ||
+                             strstr(candidate.deviceName, "Vega 20")) score = 2;
+                    else score = 1;
+                    if (index >= 0) score = 3;
                 }
-                if (index >= 0) {
+                if (want && *want && strstr(candidate.deviceName, want)) score = 4;
+                if (score > best_score) {
+                    best = devices[i];
+                    best_props = candidate;
+                    best_score = score;
+                }
+                if (index >= 0 && score < 0) {
                     snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
+                             "Vulkan GPU %d is %s. Citron requires a Radeon GPU.", index, candidate.deviceName);
                 }
+            }
+            if (best_score >= 0) {
+                *gpu = best;
+                *props = best_props;
+                free(devices);
+                return VK_SUCCESS;
             }
         }
         free(devices);
@@ -190,7 +219,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No supported Radeon GPU is visible to Vulkan (RX 7900 XTX, Pro VII, or MI50)");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -249,21 +278,41 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
                     (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
         v13 = (VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .shaderIntegerDotProduct = VK_TRUE, .subgroupSizeControl = c->wave32};
+        /* An unsupported feature struct is not written by the driver, so its
+           zero-initialized fields can otherwise look enabled. Require the KHR
+           extension itself before trusting cooperativeMatrix. */
+        uint32_t ext_count = 0;
+        int has_coopmat = 0;
+        if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count) {
+            VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
+            if (exts) {
+                if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, exts) == VK_SUCCESS)
+                    for (uint32_t i = 0; i < ext_count; ++i)
+                        if (!strcmp(exts[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_coopmat = 1;
+                free(exts);
+            }
+        }
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-        VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &matrix};
+        VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .pNext = has_coopmat ? &matrix : NULL};
         VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
         features.pNext = &v11;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         if (workspace_bytes && !v12.shaderStorageBufferArrayNonUniformIndexing) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-        int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
+        /* FP16 arithmetic and 16-bit storage are independent of cooperative
+           matrix. gfx906 supports both, and the non-WMMA kernels use them. */
+        int f16 = v12.shaderFloat16, i8 = v12.shaderInt8;
+        int sb16 = v11.storageBuffer16BitAccess, memmodel = v12.vulkanMemoryModel;
+        int cooperative = has_coopmat && matrix.cooperativeMatrix && f16 && sb16;
+        if (getenv("CITRON_NO_COOPMAT")) cooperative = 0;
         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         v12 = (VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .shaderFloat16 = cooperative, .shaderInt8 = v12.shaderInt8,
+            .shaderFloat16 = f16, .shaderInt8 = i8,
             .shaderStorageBufferArrayNonUniformIndexing = workspace_bytes != 0,
-            .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = &matrix};
+            .vulkanMemoryModel = memmodel, .pNext = cooperative ? &matrix : NULL};
         v11 = (VkPhysicalDeviceVulkan11Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-            .storageBuffer16BitAccess = cooperative, .pNext = &v12};
+            .storageBuffer16BitAccess = sb16, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
@@ -360,6 +409,50 @@ fail:
 uint32_t citron_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citron_mapped(Compute *c) { return c->mapped; }
 const char *citron_device_name(Compute *c) { return c->name; }
+
+/* Probe whether the selected GPU exposes the cooperative-matrix feature and
+   extension Citron's WMMA kernels need. Graph construction calls this before
+   creating a device so unsupported GPUs take the non-WMMA fallbacks. */
+int citron_cooperative_available(int index) {
+    if (getenv("CITRON_NO_COOPMAT")) return 0;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app};
+    VkInstance instance;
+    if (vkCreateInstance(&ici, NULL, &instance) != VK_SUCCESS) return 0;
+    int available = 0;
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props;
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128] = {0};
+    if (select_gpu(instance, index, &gpu, &props, error) == VK_SUCCESS) {
+        uint32_t ext_count = 0;
+        int has_ext = 0;
+        if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count) {
+            VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
+            if (exts) {
+                if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, exts) == VK_SUCCESS)
+                    for (uint32_t i = 0; i < ext_count; ++i)
+                        if (!strcmp(exts[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_ext = 1;
+                free(exts);
+            }
+        }
+        if (has_ext) {
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+            VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                .pNext = &matrix};
+            VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                .pNext = &v12};
+            VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &v11};
+            vkGetPhysicalDeviceFeatures2(gpu, &features);
+            available = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
+        }
+    }
+    vkDestroyInstance(instance, NULL);
+    return available;
+}
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

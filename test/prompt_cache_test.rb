@@ -99,4 +99,16 @@ class PromptCacheTest < Minitest::Test
       assert_equal 3,warm(cache,[1,2,3,4])
     end
   end
+
+  def test_prefill_reports_progress_to_timings
+    with_cache do |cache|
+      progress = []
+      timings = Object.new
+      timings.define_singleton_method(:start_prompt) { |fresh, cached| progress << [:start, fresh, cached] }
+      timings.define_singleton_method(:prompt_progress) { |n| progress << [:progress, n] }
+      timings.define_singleton_method(:finish_prompt) { progress << [:finish] }
+      cache.generate([1,2,3,4],0,sampling:@sampling,seed:1,reuse:false,timings:timings)
+      assert_equal [[:start,3,0],[:progress,3],[:finish]], progress
+    end
+  end
 end

@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#include "absmax.glsl"
 // DeltaNet output preparation for one 128-channel head of one token row
 // (gl_WorkGroupID.y): the per-head RMS norm (op 0), the sigmoid gate
 // (op 24) and Q8 packing for ssm_out (prepare), with the same arithmetic
@@ -34,7 +35,7 @@ void main() {
         float v=sigmoid(uintBitsToFloat(w[p.gate+token*p.gate_stride+i]))*normalized;
         w[p.gated+token*p.gated_stride+i]=floatBitsToUint(v);
         // prepare: one 32-value block per 32-lane cluster.
-        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        float scale=cluster_absmax(v,32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(v/scale));
         int total=subgroupClusteredAdd(code,32);
         uint dst=p.qx+token*p.qx_stride+10*(i/32), bits=uint(code)&255;

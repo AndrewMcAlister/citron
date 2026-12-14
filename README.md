@@ -70,6 +70,20 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
+### Monitoring
+
+Citron exposes llama.cpp-compatible live counters for dashboards such as `AI_Monitor`. `GET /metrics` reports `llamacpp:requests_processing`, `llamacpp:requests_deferred`, `llamacpp:prompt_tokens_seconds` and `llamacpp:predicted_tokens_seconds`; while a request is in flight, `GET /slots` reports the running prompt and decode counters. Point the monitor's upstream at Citron (`http://127.0.0.1:8080`) and use the monitor's proxy URL for clients.
+
+### Windows service
+
+`install-service.ps1` registers Citron with NSSM as an automatic Windows service named `citron`, starts it on boot, restarts it on failure, and writes logs to `logs\citron.out.log` and `logs\citron.err.log`. The defaults launch the current 64K model on `127.0.0.1:8080`; override `-Model`, `-ContextSize`, `-GpuIndex`, `-Port`, or `-ServiceName` as needed.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-service.ps1
+```
+
+Re-run it after changing code or parameters. `uninstall-service.ps1` removes the service but leaves files and logs in place.
+
 ### Fixing Language Mixtures
 
 Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)

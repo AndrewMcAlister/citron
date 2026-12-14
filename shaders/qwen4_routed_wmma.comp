@@ -8,6 +8,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#include "absmax.glsl"
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 layout(constant_id=0) const uint first_format=44;
@@ -94,7 +95,7 @@ void main() {
         } else {
             vec2 g=vec2(acc[2*i][e],acc[2*i+1][e]);
             vec2 h=(g/(1.0+exp(-g)))*vec2(aux[2*i][e],aux[2*i+1][e]);
-            float scale=subgroupClusteredMax(max(abs(h.x),abs(h.y)),16)/127.0;
+            float scale=cluster_absmax(max(abs(h.x),abs(h.y)),16)/127.0;
             ivec2 quant=scale==0 ? ivec2(0) : ivec2(roundEven(h/scale));
             int sum=subgroupClusteredAdd(quant.x+quant.y,16);
             uvec2 v=uvec2(quant)&255u;

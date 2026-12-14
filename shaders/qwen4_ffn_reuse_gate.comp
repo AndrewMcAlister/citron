@@ -3,6 +3,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
 layout(local_size_x=512) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=50;
@@ -46,7 +47,7 @@ void main() {
     barrier();
     uint t=thread/32, digit=(mask>>(4*(t%8)))&15;
     if(thread<256 && digit!=0) {
-        float v=activation[thread], scale=subgroupClusteredMax(abs(v),32)/127.0;
+        float v=activation[thread], scale=cluster_absmax(v,32)/127.0;
         int q=scale==0 ? 0 : int(roundEven(v/scale));
         int total=subgroupClusteredAdd(q,32);
         uint dst=p.mid+((9*t+digit-1)*16+chunk)*10, b=uint(q)&255;

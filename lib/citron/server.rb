@@ -7,22 +7,110 @@ require_relative 'prompt_cache'
 
 module Citron
   class Server
+    # Live slot and Prometheus-compatible counters for external monitors.
+    class Telemetry
+      def initialize(capacity)
+        @capacity = capacity
+        @lock = Mutex.new
+        @processing = false
+        @prompt_total = @prompt_processed = @decoded = 0
+        @prompt_window = @decoded_window = 0
+        @scraped = nil
+      end
+
+      def start(prompt_tokens)
+        @lock.synchronize do
+          @processing = true
+          @prompt_total = prompt_tokens
+          @prompt_processed = @decoded = 0
+        end
+      end
+
+      def finish
+        @lock.synchronize { @processing = false }
+      end
+
+      def prompt_start(fresh, cached)
+        @lock.synchronize do
+          @prompt_total = fresh + cached
+          @prompt_processed = @decoded = 0
+        end
+      end
+
+      def prompt_progress(tokens)
+        return unless tokens.positive?
+        @lock.synchronize do
+          @prompt_processed += tokens
+          @prompt_window += tokens
+        end
+      end
+
+      def token
+        @lock.synchronize do
+          @decoded += 1
+          @decoded_window += 1
+        end
+      end
+
+      def slots
+        @lock.synchronize do
+          slot = {id: 0, is_processing: @processing, n_ctx: @capacity}
+          if @processing
+            slot[:n_prompt_tokens] = @prompt_total
+            slot[:n_prompt_tokens_processed] = @prompt_processed
+            slot[:next_token] = [{n_decoded: @decoded}]
+          end
+          [slot]
+        end
+      end
+
+      def metrics
+        now = clock
+        @lock.synchronize do
+          seconds = @scraped ? now - @scraped : 0.0
+          prompt, decoded = @prompt_window, @decoded_window
+          @prompt_window = @decoded_window = 0
+          @scraped = now
+          rate = ->(tokens) { seconds.positive? ? tokens / seconds : 0.0 }
+          {prompt_tps: rate.call(prompt), predicted_tps: rate.call(decoded),
+           processing: @processing ? 1 : 0, deferred: 0}
+        end
+      end
+
+      private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
     class Timings
       attr_reader :predicted_n
+
+      def initialize(telemetry = nil)
+        @telemetry = telemetry
+        @prompt_processed = 0
+      end
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
+        @prompt_processed = 0
         @start = clock
+        @telemetry&.prompt_start(fresh, cached)
+      end
+
+      def prompt_progress(tokens)
+        @prompt_processed += tokens
+        @telemetry&.prompt_progress(tokens)
       end
 
       def finish_prompt
         @decode_start = clock
+        remaining = @prompt_n - @prompt_processed
+        prompt_progress(remaining) if remaining.positive?
       end
 
       def record_token
         @predicted_n += 1
         @last_token = clock
+        @telemetry&.token
       end
 
       def to_h
@@ -100,6 +188,7 @@ module Citron
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
       @slot = Mutex.new
+      @telemetry = Telemetry.new(@capacity)
       @created = Time.now.to_i
     end
 
@@ -112,7 +201,7 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools].each do |prefix|
+      %w[/v1 /models /props /slots /health /tools /metrics].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -127,8 +216,11 @@ module Citron
                when '/health' then {status: 'ok'}
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
-               when '/v1/models' then {object: 'list', data: [model]}
+               when '/slots' then telemetry.slots
+               when '/metrics'
+                 res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
+                 metrics_text
+               when '/models', '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
                  return error(res, 405, 'Use POST') unless method == 'POST'
@@ -140,7 +232,7 @@ module Citron
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
-      res.body = JSON.generate(result)
+      res.body = result.is_a?(String) ? result : JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
     rescue ArgumentError => e
@@ -161,6 +253,29 @@ module Citron
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+    end
+
+    def telemetry
+      @telemetry ||= Telemetry.new(@capacity)
+    end
+
+    # Match the llama.cpp metric names that existing monitors already scrape.
+    def metrics_text
+      values = telemetry.metrics
+      format(<<~METRICS, values[:processing], values[:deferred], values[:prompt_tps], values[:predicted_tps])
+        # HELP llamacpp:requests_processing Requests currently processing.
+        # TYPE llamacpp:requests_processing gauge
+        llamacpp:requests_processing %d
+        # HELP llamacpp:requests_deferred Requests waiting for a slot.
+        # TYPE llamacpp:requests_deferred gauge
+        llamacpp:requests_deferred %d
+        # HELP llamacpp:prompt_tokens_seconds Prompt tokens processed per second.
+        # TYPE llamacpp:prompt_tokens_seconds gauge
+        llamacpp:prompt_tokens_seconds %.1f
+        # HELP llamacpp:predicted_tokens_seconds Predicted tokens per second.
+        # TYPE llamacpp:predicted_tokens_seconds gauge
+        llamacpp:predicted_tokens_seconds %.1f
+      METRICS
     end
 
     def error(res, status, message, code = nil)
@@ -219,15 +334,20 @@ module Citron
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      timings = Timings.new
+      timings = Timings.new(telemetry)
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
-          stats = timings.to_h
-          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
-          [reason, usage, stats]
+          telemetry.start(ids.size)
+          begin
+            reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+            stats = timings.to_h
+            warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                        base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                        stats[:predicted_n], stats[:predicted_per_second])
+            [reason, usage, stats]
+          ensure
+            telemetry.finish
+          end
         end
       end
       if stream

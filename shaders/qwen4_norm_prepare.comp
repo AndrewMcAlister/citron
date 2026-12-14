@@ -2,6 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams; } p;
@@ -32,7 +33,7 @@ void main() {
         uint i=tile*(2048/STREAM_TILES)+k;
         float x=uintBitsToFloat(w[p.x+first+i])*inverse*uintBitsToFloat(w[p.weight+stream*2048+i]);
         w[p.normalized+first+i]=floatBitsToUint(x);
-        float scale=subgroupClusteredMax(abs(x),32)/127.0;
+        float scale=cluster_absmax(x,32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(x/scale));
         int total=subgroupClusteredAdd(code,32);
         uint q=p.qx+(first+i)/32*10;

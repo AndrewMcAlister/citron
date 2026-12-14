@@ -18,6 +18,9 @@ module Citron
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
+      # Without cooperative matrix, gfx906 takes the generic prompt kernels;
+      # batch 32 is the verified width for that path.
+      return 32 unless Citron::Compute.cooperative?
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
@@ -126,6 +129,7 @@ module Citron
     end
 
     def tile_formats = TILES
+    def coopmat? = Citron::Compute.cooperative?
 
     HALF_PLANES = 15
     LANGFIX_HEAD = 2048 # specialization bit in tile_matvec
@@ -306,7 +310,7 @@ module Citron
           return
         end
       end
-      if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
+      if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]]) && coopmat?
         weight,quantized = mix
         params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
         @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
@@ -352,7 +356,13 @@ module Citron
           if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
-            shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
+            # gfx906 exposes no VK_KHR_cooperative_matrix; the prompt variant
+            # has the same layout and 32 query rows on a normal wave64 pipeline.
+            shader,rows = if n >= 32
+                            coopmat? ? ['qwen4_scores_matrix',16] : ['qwen4_scores_prompt',32]
+                          else
+                            ['qwen4_scores_short',8]
+                          end
             @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),256,(n+rows-1)/rows]
           else
             super(0,score_groups,score_args,start,n)
@@ -372,13 +382,13 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
-      if repeats == 8 && @batch >= 512
+      if repeats == 8 && @batch >= 512 && coopmat?
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
         return
       end
-      if repeats == 8 && @batch >= 64
+      if repeats == 8 && @batch >= 64 && coopmat?
         splits = (tiles+7)/8
         stride = heads*splits*258
         slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
@@ -601,7 +611,7 @@ module Citron
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
-        if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
+        if coopmat? && (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
           @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
           tail = args.dup
@@ -609,12 +619,12 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
-        if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
+        if coopmat? && (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
         end
-        if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
+        if coopmat? && (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
           tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
           @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
@@ -629,7 +639,7 @@ module Citron
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
-        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+        if coopmat? && @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
           shader = case first
                    when TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
                    when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
@@ -681,7 +691,7 @@ module Citron
         if segmented
           args = args.dup
           args[15] = @expert_order
-          if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+          if coopmat? && @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]

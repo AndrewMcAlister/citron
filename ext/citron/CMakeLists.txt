@@ -4,6 +4,12 @@ project(citron_native LANGUAGES C CXX)
 # Honor the running Ruby's configured include paths and cache explicit overrides.
 find_path(RUBY_HEADER_DIR ruby.h HINTS "${RUBY_HEADER_HINT}" NO_DEFAULT_PATH REQUIRED)
 find_path(RUBY_ARCH_HEADER_DIR ruby/config.h HINTS "${RUBY_ARCH_HEADER_HINT}" NO_DEFAULT_PATH REQUIRED)
+# MinGW PE DLLs must import Ruby's C API from its import library; ELF lets a
+# shared object leave these symbols unresolved, PE does not.
+if(WIN32)
+    find_library(RUBY_LIBRARY NAMES x64-ucrt-ruby340 x64-msvcrt-ruby340 ruby340
+        HINTS "${RUBY_LIB_HINT}" NO_DEFAULT_PATH REQUIRED)
+endif()
 
 get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(llama_src "${root}/deps/llama.cpp")
@@ -20,6 +26,9 @@ set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
 target_link_libraries(citron_native PRIVATE llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
+if(WIN32)
+    target_link_libraries(citron_native PRIVATE "${RUBY_LIBRARY}")
+endif()
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
