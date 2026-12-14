@@ -14,6 +14,8 @@ loading, or the DFlash2 path.
 At a glance:
 
 - Ordinary greedy decode on the 35-token smoke prompt is 69.80 tok/s.
+- On the fixed 64K prompt at batch 32, ordinary prefill is 213.5 tok/s and
+  decode is 67.5 tok/s (medians with the measured stage uninstrumented).
 - DFlash2 is parked: its best width was 65.98 tok/s, because verification on
   gfx906 costs more than the draft saves. Qwen4 MTP is also parked; Citron has
   no MTP path and it would share the same verifier bottleneck.
@@ -26,7 +28,7 @@ The running no-draft server is the live service (`citron`, managed by NSSM) and
 must be left alone outside an approved maintenance window:
 
 ```text
-Service citron, PID 3160
+Service citron, NSSM (PID 24116 after the 2026-12-14 baseline window)
 "C:\Ruby34-x64\bin\ruby.exe" bin/citron --listen "127.0.0.1:8080" --model "D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf" --context-size 65536 --gpu 0
 http://127.0.0.1:8080/
 ```
@@ -53,9 +55,84 @@ checkpoint `0901f1eb6555837ff85ff9b13a032db622e70853`.
 | Live server decode | 65.22 tok/s | 14-token request; includes HTTP/request overhead |
 | Live server prefill | 139.42 tok/s | 29-token request |
 
-There is **no 64K-prompt benchmark yet**. The 64K value above is the configured
-context capacity, not the measured prompt length. Establishing a repeatable
-64K baseline is the first task; do not tune against the 35-token run alone.
+### 64K fixed-prompt baseline (2026-12-14)
+
+Frozen prompt: `build/verifier/strata-english.prompt` (65,024 tokens), SHA-256
+`2d97928b0f4e9ad75aeed47a5645cc15b5edf352f45514482726816b1c804a99`. It was
+formed from pinned Strata-rdna3 `5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860`
+(`build/verifier/english-r0.json`) with
+`Citron::Sampling.new(reasoning: "off").format_prompt`.
+
+Run flags (checkpoint `0901f1e`): `C:\Ruby34-x64\bin\ruby.exe bin\citron
+--raw-prompt --model <Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf>
+--context-size 65536 --max-output-tokens 128 --seed 42 --temperature 0.0
+--top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repetition-penalty 1
+--prefill-batch 32`, stdin = the frozen prompt, stdout = generated text, no
+`--draft`. `bin/citron-bench` cannot spawn the extensionless `bin/citron` on
+Windows, so the Ruby interpreter was invoked directly. Scheduler:
+`build/iterate/run-baseline.ps1`; logs and outputs:
+`build/iterate/gfx906-64k-b32-{full,decode}-r{1,2,3}.{log,txt}`.
+
+The two profile modes instrument different stages. `--profile full` records
+prompt stage times and adds about **44.5 s (14.6%)** to prefill wall time, but
+leaves decode uninstrumented. `--profile decode` records the first 32 decode
+steps (inflating its wall decode rate), but leaves prefill uninstrumented. The
+clean "profiling off" prefill numbers therefore come from the `decode` runs,
+and the clean decode numbers come from the `full` runs; both sets use the same
+binary, model, prompt, flags, and output hash.
+
+| Mode | Prefill wall, runs → median | Decode wall, runs → median | Load time, runs → median |
+| --- | --- | --- | --- |
+| `--profile full` | 348.676, 349.062, 350.487 s (186.5, 186.3, 185.5 tok/s) → **349.062 s / 186.3 tok/s**; spread 0.52% | 65.048, 69.160, 67.485 tok/s → **67.485 tok/s** (14.82 ms/token); spread 6.09% | 21.016, 20.847, 20.630 s → **20.847 s** |
+| `--profile decode` | 302.723, 304.612, 310.226 s (214.8, 213.5, 209.6 tok/s) → **304.612 s / 213.5 tok/s**; spread 2.46% | 60.444, 60.844, 52.807 tok/s → **60.444 tok/s** (r3 outlier; r1–r2 spread 0.66%) | 21.552, 20.694, 21.962 s → **21.552 s** |
+
+Clean baseline for later comparisons: **prefill 304.612 s / 213.5 tok/s**
+(median, prompt uninstrumented) and **decode 67.485 tok/s / 14.82 ms/token**
+(median, decode uninstrumented). Decode's 6.09% spread is from the short
+128-token measurement window; its r3 profile run was a transient ~2× slowdown
+across all stages (prefill also rose to 310.2 s). Prefill spread is effectively
+within the 3% baseline gate, decode spread is reported rather than hidden, and
+all performance gates must compare medians across repeated runs.
+
+| Invariant | Result across all six runs |
+| --- | --- |
+| Target device arenas | **22.829 GiB**, including **21.150 GiB weights**; host transfers 1.25 MiB |
+| Peak context/GPU memory | included in the 22.829 GiB target-arena report; no separate peak counter is printed |
+| Model load | median **20.93 s** (six runs: 20.630–21.962 s) |
+| Generated text | 528 bytes; SHA-256 `bf50e4a2e1090baa8bdaa0e05fa78aad223ccbed1af6efc1a50afe8b3cb53976` (identical in all six) |
+| Known-answer check | `ALPHA-7391`, `BRAVO-2846`, `CHARLIE-6158` |
+
+Prompt profile (`--profile full`, `first 64992 prompt tokens`; top stages, ms):
+
+| Stage | r1 | r2 | r3 | Median | Share of 349.062 s wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `qwen4_expert_prompt` | 125307.795 | 125646.946 | 126144.101 | **125647 ms** | 36.0% |
+| `tile_prompt` | 113144.681 | 113487.404 | 113799.160 | **113487 ms** | 32.5% |
+| `qwen4_delta_prompt` | 18707.011 | 18803.019 | 18854.042 | **18803 ms** | 5.4% |
+| `qwen4_sparse_qk` | 7792.098 | 7802.117 | 7833.067 | **7802 ms** | 2.2% |
+| `prepare_prompt` | 7349.587 | 7802.623 | 7869.300 | **7803 ms** | 2.2% |
+| `qwen4_router_prompt` | 6654.737 | 6726.272 | 6787.966 | **6726 ms** | 1.9% |
+| `qwen4_sparse_value` | 5205.984 | 5211.393 | 5227.895 | **5211 ms** | 1.5% |
+| `other` | 2909.283 | 2915.624 | 2924.227 | **2916 ms** | 0.8% |
+
+The remaining profiled wall is smaller prompt ops (`prompt op 36` ~3.55 s,
+`prompt op 1` ~3.45 s, `prompt op 23` ~2.52 s, `qwen4_scores_prompt` ~1.70 s,
+and others) plus unassigned profiler/synchronization overhead. P1 starts with
+the two large stages above; P2 must also collect a full profile at the winning
+batch width because the stage mix can change.
+
+Decode profile (`--profile decode`, mean of the first 32 decode steps; ms):
+
+| Stage | r1 | r2 | r3 (outlier) | Median |
+| --- | ---: | ---: | ---: | ---: |
+| `projection` | 6.471 | 6.420 | 13.232 | **6.471** |
+| `qwen4_ffn_gate` | 3.129 | 3.093 | 3.945 | **3.129** |
+| `qwen4_ffn_down` | 1.677 | 1.609 | 2.758 | **1.677** |
+| `qwen4_ffn_input` | 1.258 | 1.227 | 1.723 | **1.258** |
+| `qwen4_mix_q8` | 0.897 | 0.878 | 1.283 | **0.897** |
+| `qwen4_sparse_tiles` | 0.845 | 0.831 | 1.123 | **0.845** |
+| `qwen4_norm_scalar` | 0.664 | 0.671 | 0.869 | **0.671** |
+| `qwen4_delta_scalar` | 0.417 | 0.407 | 0.662 | **0.417** |
 
 The 32 GB board has roughly 9 GiB of nominal headroom after the target arenas.
 Use actual arena logs, not nominal capacity, when evaluating larger batches or
@@ -213,6 +290,37 @@ Gate: at least 10% faster 64K prompt processing at a width that also passes
 the output/logit checks, with no decode regression. Otherwise document the
 result and leave the default at 32.
 
+#### P2 sweep results (2026-12-14)
+
+Single 64K frozen-prompt run per width (`--seed 42 --temperature 0.0
+--max-output-tokens 128`, profiling off):
+
+| Batch | Prefill wall | Prefill tok/s | Decode tok/s | Arenas | Load | Output |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 16 | 397.367 s | 163.6 | 64.4 | 22.523 GiB | 20.617 s | code list refused (no crash) |
+| 32 | 303.500 s | 214.2 | 68.6 | 22.829 GiB | 20.510 s | all three codes correct |
+| 64 | 283.001 s | 229.8 | 67.1 | 22.274 GiB | 21.697 s | all three codes correct |
+| 128 (before fix) | — | — | — | 22.326 GiB | 19.506 s | exit 1: `RangeError` from garbage token id |
+| 128 (fixed) | 272.954 s | 238.2 | 65.2 | 22.326 GiB | 20.844 s | all three codes correct |
+
+The batch-128 prefill is 11.2% faster than batch 32 and 3.7% faster than
+batch 64, and the 65,023-token prefill remainder (127) was handled by the
+32/31 tails. Decode at b128 (65.2 tok/s) is below b32 (68.6 tok/s), so the
+10% prefill gate is met on this run but the no-decode-regression part needs
+three-run medians and the Python prompt before changing the gfx906 default.
+
+Root cause of the batch-128 failure: `Qwen4#schedule_projection` skipped the
+`hc_attn_up` and `hc_ffn_up` projections whenever `@prefill_mix` matched at
+`batch % 128 == 0`, but `Qwen4#prompt_op` replaces the consuming op22 mixer
+with `qwen4_hc_wmma` only when `coopmat?` is true. On gfx906 (`coopmat?`
+false) the up projections were suppressed while the generic op22 still read
+the uninitialized `gates` buffer, producing garbage logits and an invalid
+token id (`Vocab.eog?` `RangeError`). The fix adds a `coopmat?` guard to the
+up-projection suppression in `lib/citron/qwen4.rb`; the generated b128
+schedule now contains both `qwen4_panel1_prompt` up projections, matching
+batch 64. A shortened 1,351-token prompt also passes at b128 (252.1 tok/s vs
+214.2 tok/s at b64) and recovers all planted codes.
+
 ### P3 — Decode path profiling, attention, and dispatch fusion
 
 Decode is about 14.3 ms/token on the short prompt and will be slower at 64K as
@@ -365,7 +473,8 @@ sampling settings, and output limit for every revision.
 These are local, outside the Git checkout unless noted. Do not delete anything
 during this planning task.
 
-- **Live server:** leave service `citron` (PID 3160) and the no-draft 64K configuration untouched outside an approved maintenance window.
+- **Live server:** leave the NSSM service `citron` (no-draft 64K configuration)
+  untouched outside an approved maintenance window.
 - **DFlash2 artifacts:** `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-BF16.gguf`
   and `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-Q8_0.gguf` are unused by the live
   server. Retain them until the plan closes, then remove only with explicit
@@ -392,6 +501,9 @@ during this planning task.
 | 2026-12-14 | Park Qwen4 MTP | No Citron MTP path; port cost high and shares verifier bottleneck |
 | 2026-12-14 | Focus on ordinary prefill/decode | Largest available gain without speculative complexity |
 | 2026-12-14 | Commit the gfx906 port as checkpoint `0901f1e` | Clean baseline before performance changes |
+| 2026-12-14 | Establish fixed 64K baseline at batch 32 | Prefill median 213.5 tok/s (profiling off; 186.3 tok/s with full profile overhead); decode 67.485 tok/s; all six outputs hash identically |
+| 2026-12-14 | Fix gfx906 batch-128 packed-mixer path | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
+| 2026-12-14 | Keep gfx906 prefill batch default at 32 for now | b128 single run was 11.2% faster in prefill than b32 but 65.2 vs 68.6 tok/s decode; repeat medians and Python prompt still needed |
 
 ## Open questions
 
@@ -401,7 +513,9 @@ during this planning task.
   use arena logs, wall-clock timings, and repeated runs rather than board-wide
   counters.
 - Do batch widths 64 and 128 handle all 64K tails and sparse-attention window
-  boundaries correctly? The P2 gate answers this.
+  boundaries correctly? Single frozen-prompt runs pass for 64/128 (including
+  the 127-token remainder via 32/31 tails); repeat runs and the Python prompt
+  remain to confirm stability.
 - Are there any output differences caused by the current `absmax` workaround at
   long context? P6 must answer this before the port is considered complete.
 

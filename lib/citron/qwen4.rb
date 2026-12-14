@@ -590,7 +590,7 @@ module Citron
         return
       end
       unless groups.is_a?(Array)
-        return if (@batch%128).zero? && @prefill_mix.key?(args[2])
+        return if coopmat? && (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
         if @saving_prefix && [3,5,6,7].include?(@batch)
           tile = prompt_kernel('qwen4_verify_partial',[first,second])
