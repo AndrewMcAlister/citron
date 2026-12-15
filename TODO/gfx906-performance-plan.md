@@ -20,7 +20,7 @@ At a glance:
   decode is 67.5 tok/s (medians with the measured stage uninstrumented).
 - The 2026-12-15 P2 three-run sweep selects batch 128 for ordinary gfx906 64K
   prompts: median prefill 237.8 tok/s (English) and 238.5 tok/s (Python) vs
-  216.1/215.8 at batch 32 (+10.0%/+10.5%); median decode 70.9 tok/s on both.
+  215.6/215.8 at batch 32 (+10.3%/+10.5%); median decode 70.9 tok/s on both.
 - DFlash2 is parked: its best width was 65.98 tok/s, because verification on
   gfx906 costs more than the draft saves. Qwen4 MTP is also parked; Citron has
   no MTP path and it would share the same verifier bottleneck.
@@ -343,16 +343,31 @@ frozen Python prompt (`build\verifier\strata-code.prompt`, 65,024 tokens, CRLF,
 Scripts, logs, outputs and the per-run TSV are local under `build/iterate`
 (`make-prompts.rb`, `run-p2-sweep.ps1`, `p2-sweep-progress.tsv`, `gfx906-p2-*`).
 
+Audit note: the first four scheduled runs (English b32/b64/b128 r1 and Python
+b32 r1, 15:11:43–15:32:42) overlapped the running NSSM service
+`entity_in_the_shed` (a Rust/Axum HTTP client on port 5005 with
+`LM_ENGINE_HOST=http://127.0.0.1:8080`, stopped at 15:29:51). It has no GPU
+dependencies, made no file modifications or log entries in the window, and
+port 8080 was closed from 15:11:16, so interference was unlikely; however all
+four overlapped runs were rerun cleanly on the same day (16:50:14–17:11:28)
+with `citron` and `entity_in_the_shed` both confirmed `Stopped` and ports
+8080/5005 closed. Original logs/outputs and the pre-rerun TSV are archived
+under `build/iterate/entity-overlap-originals/`; rerun scripts/logs are
+`run-p2-entity-rerun.ps1`, `p2-entity-rerun-progress.tsv` and
+`p2-entity-rerun-scheduler.log`. The clean reruns produced identical output
+hashes to the originals and their rows are merged into `p2-sweep-progress.tsv`;
+the table below uses those clean values.
+
 | Prompt | Batch | Prefill wall, runs → median | Prefill tok/s median (spread) | Decode tok/s median (spread) | Arenas | Load median |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| English | 32 | 299.656, 304.060, 300.931 → 300.931 s | 216.10 (1.48%) | 68.60 (3.79%) | 22.829 GiB | 19.740 s |
-| English | 64 | 280.758, 280.258, 280.309 → 280.309 s | 232.00 (0.17%) | 68.64 (4.66%) | 22.274 GiB | 20.127 s |
-| English | 128 | 273.497, 272.669, 273.421 → 273.421 s | 237.80 (0.34%) | 70.85 (1.37%) | 22.326 GiB | 20.924 s |
-| Python | 32 | 302.826, 301.329, 301.051 → 301.329 s | 215.80 (0.60%) | 70.02 (9.51%) | 22.829 GiB | 19.264 s |
+| English | 32 | 301.566, 304.060, 300.931 → 301.566 s | 215.60 (1.07%) | 69.07 (2.07%) | 22.829 GiB | 19.364 s |
+| English | 64 | 282.020, 280.258, 280.309 → 280.309 s | 232.00 (0.60%) | 68.90 (1.44%) | 22.274 GiB | 19.881 s |
+| English | 128 | 274.657, 272.669, 273.421 → 273.421 s | 237.80 (0.76%) | 70.85 (2.64%) | 22.326 GiB | 20.155 s |
+| Python | 32 | 303.108, 301.329, 301.051 → 301.329 s | 215.80 (0.70%) | 70.02 (1.61%) | 22.829 GiB | 19.264 s |
 | Python | 64 | 279.832, 280.016, 279.729 → 279.832 s | 232.40 (0.13%) | 70.14 (0.86%) | 22.274 GiB | 19.958 s |
 | Python | 128 | 272.737, 272.553, 272.611 → 272.611 s | 238.50 (0.08%) | 70.95 (2.76%) | 22.326 GiB | 20.115 s |
 
-All 18 runs exited 0 on the Radeon Pro VII, prefilled the same 65,023 prompt
+All 18 final runs exited 0 on the Radeon Pro VII, prefilled the same 65,023 prompt
 positions (the 127-token b128 remainder via 32/31 tails), generated 128 tokens
 and recovered all three planted codes; no log contains an error pattern. Each
 same-prompt/same-width triple is byte-identical. Different widths produce
@@ -370,11 +385,11 @@ still recover every code. Output hashes (same for all three repeats):
 | Python | 128 | 698 | `658764496cdf05e0d46105c0809987a3279cd8c47c7b306ebcba219af077b7bf` |
 
 The English b32 output hash matches the P0 baseline, and the b64/b128 hashes
-match the 2026-12-14 fixed single-run outputs exactly. b128 prefill is 10.04%
-faster than b32 on English (237.80 vs 216.10 tok/s) and 10.52% faster on Python
-(238.50 vs 215.80), while b64 reaches only 7.36% and 7.69%. b128 decode medians
-are 70.85 vs 68.60 tok/s on English and 70.95 vs 70.02 on Python, so there is
-no decode regression (the b32 Python spread includes one 63.5 tok/s outlier);
+match the 2026-12-14 fixed single-run outputs exactly. Clean reruns kept every
+output hash unchanged. b128 prefill is 10.30% faster than b32 on English
+(237.80 vs 215.60 tok/s) and 10.52% faster on Python (238.50 vs 215.80), while
+b64 reaches only 7.61% and 7.69%. b128 decode medians are 70.85 vs 69.07 tok/s
+on English and 70.95 vs 70.02 on Python, so there is no decode regression;
 b128 also uses 0.503 GiB less arena than b32. Decision: make batch 128 the
 default in `Qwen4.prefill_batch` for ordinary gfx906 prompts of at least 4,096
 tokens, keeping 32 for short prompts, tails and verifier rows.
@@ -563,7 +578,8 @@ during this planning task.
 | 2026-12-14 | Fix gfx906 batch-128 packed-mixer path | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
 | 2026-12-14 | Keep gfx906 prefill batch default at 32 for now | b128 single run was 11.2% faster in prefill than b32 but 65.2 vs 68.6 tok/s decode; repeat medians and Python prompt still needed |
 | 2026-12-15 | Drop `--gpu 0` from the service; auto-select Radeon | LocalSystem Vulkan enumeration put the Radeon 780M iGPU at GPU 0 and Pro VII at GPU 1, causing service decode ~20 tok/s / prefill ~94 tok/s vs ~72 tok/s decode on Pro VII |
-| 2026-12-15 | Set gfx906 ordinary 64K prefill default to batch 128 | Three-run medians on both frozen prompts: 237.8/238.5 tok/s vs 216.1/215.8 at b32 (+10.0%/+10.5%), decode 70.9/70.9 vs 68.6/70.0 (no regression); b64 only +7.4%/+7.7%; keep 32 for short prompts, tails and verifiers |
+| 2026-12-15 | Set gfx906 ordinary 64K prefill default to batch 128 | Three-run medians on both frozen prompts: 237.8/238.5 tok/s vs 215.6/215.8 at b32 (+10.3%/+10.5%), decode 70.9/70.9 vs 69.1/70.0 (no regression); b64 only +7.6%/+7.7%; keep 32 for short prompts, tails and verifiers |
+| 2026-12-15 | Rerun the four entity-overlap P2 runs after stopping `entity_in_the_shed` | First four scheduled r1 runs overlapped the client service; clean reruns had identical output hashes and similar rates |
 
 ## Open questions
 
