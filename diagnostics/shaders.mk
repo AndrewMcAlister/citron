@@ -1,7 +1,7 @@
 include ext/citron/shaders.mk
 
 .PHONY: diagnostics
-DIAGNOSTIC_SHADERS = decode f32_matvec iq4_xs_matvec moe \
+DIAGNOSTIC_SHADERS = absmax_check decode f32_matvec iq4_xs_matvec moe \
     q8_matvec qwen4_control_down qwen4_control_gate qwen4_expert_down \
     qwen4_expert_down_packed qwen4_expert_fused qwen4_expert_gate qwen4_expert_merge \
     qwen4_expert_serial qwen4_expert_tile8 qwen4_ffn_down_grouped qwen4_ffn_gate_expert_major \
@@ -31,6 +31,11 @@ build/decode.spv: shaders/token_dispatch.glsl
 
 build/read_bandwidth.spv: diagnostics/shaders/read_bandwidth.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
+
+build/absmax_check.spv: diagnostics/shaders/absmax_check.comp shaders/absmax.glsl | build
+	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
+
+build/qwen4_ffn_gate_stream.spv build/qwen4_ffn_gate_rows4.spv build/qwen4_ffn_gate_expert_major.spv build/qwen4_ffn_gate_grouped.spv build/qwen4_expert_gate.spv: shaders/absmax.glsl
 
 build/qwen4_ffn_gate_stream.spv: shaders/qwen4_ffn_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DSTREAM_GATE $< -o $@

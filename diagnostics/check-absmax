@@ -1,0 +1,87 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/compute'
+
+rows = 1024
+args = ARGV.dup
+while (arg = args.first)&.start_with?('--')
+  args.shift
+  case arg
+  when '--rows'
+    rows = Integer(args.shift || abort('missing value for --rows'))
+  else
+    abort "unknown option #{arg}"
+  end
+end
+abort "usage: #{$0} [--rows N] [SHADER.spv]" unless (0..1).cover?(args.size)
+abort 'rows must be between 1 and 65535' unless rows.between?(1,65_535)
+shader = args.fetch(0, File.expand_path('../build/absmax_check.spv', __dir__))
+abort "missing #{shader}" unless File.file?(shader)
+
+rng = Random.new(20_261_215)
+values = rows.times.flat_map do |row|
+  case row % 5
+  when 0
+    # All-negative clusters catch a removed or dropped abs().
+    Array.new(64) { |lane| -(((row*37+lane*13) % 257)+1).to_f }
+  when 1
+    # Large magnitudes at every 16-lane cluster edge detect cross-cluster leaks.
+    Array.new(64) do |lane|
+      edge = [0,15,16,31,32,47,48,63].include?(lane)
+      edge ? -(5000.0+row*7+lane) : -((lane+row) % 19+1)
+    end
+  when 2
+    # Thin signed zeros and tiny values around an otherwise negative row.
+    Array.new(64) { |lane| lane.even? ? -0.0 : -((lane%5+1)*1.0e-30) }
+  when 3
+    # Maxima on opposite sides of each 32-lane reduction boundary.
+    Array.new(64) { |lane| lane==31 ? -9000.0 : lane==32 ? -8000.0 : (lane%3-2)*125.0 }
+  else
+    Array.new(64) do
+      value = (rng.rand*2-1)*1000
+      row.even? ? -value.abs : value
+    end
+  end
+end
+packed = values.pack('e*')
+floats = packed.unpack('e*')
+
+words = 0
+take = ->(n) { base = words; words += n; base }
+input = take.call(rows*64)
+out32_a, out16_a, info_a = [rows*64,rows*64,rows].map(&take)
+out32_b, out16_b, info_b = [rows*64,rows*64,rows].map(&take)
+
+vk = Citron::Compute
+vk.open(words*4, shader) do |ctx,arena|
+  puts vk.device_name(ctx).to_s
+  code = File.binread(shader)
+  vk.check(vk.add_wave32_variant(ctx,code,code.bytesize,0,nil))
+  arena[input*4,packed.bytesize] = packed
+  [[out32_a,out16_a,info_a],[out32_b,out16_b,info_b]].each_with_index do |(out32,out16,info),pipeline|
+    params = [input,out32,out16,info].pack('L4').ljust(64,"\0")
+    vk.record(ctx,pipeline,params,rows)
+  end
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+
+  names = %w[wave64-requested wave32-requested]
+  [[out32_a,out16_a,info_a],[out32_b,out16_b,info_b]].each_with_index do |(out32,out16,info),variant|
+    sizes = arena[info*4,rows*4].unpack('L*')
+    abort "#{names[variant]} mixed subgroup sizes #{sizes.uniq.inspect}" unless sizes.uniq.size == 1
+    subgroup = sizes.first
+    abort "unexpected subgroup size #{subgroup}" unless [32,64].include?(subgroup)
+    puts "#{names[variant]} subgroup #{subgroup}"
+    {16=>out16,32=>out32}.each do |width,out|
+      actual = arena[out*4,rows*64*4].unpack('e*')
+      rows.times do |row|
+        64.times do |lane|
+          expected = floats[row*64+(lane/width)*width,width].map(&:abs).max
+          got = actual[row*64+lane]
+          abort "#{names[variant]} width #{width} row #{row} lane #{lane}: expected #{expected}, got #{got}" unless
+            got == expected && got >= 0
+        end
+      end
+    end
+  end
+  puts "cluster_absmax matched #{floats.size} adversarial values across 16- and 32-lane clusters"
+end

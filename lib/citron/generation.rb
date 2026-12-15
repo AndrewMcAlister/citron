@@ -68,6 +68,13 @@ module Citron
       sums
     end
 
+    # The final token is left for the decode path, so ids.size-1 tokens are
+    # scheduled. Any remainder below the smallest recorded tail is consumed by
+    # the existing decode loop one token at a time.
+    def prefill_runs(graphs, ids, batch)
+      Qwen4PromptGraph.prefill_runs(batch, graphs.first.tail_modes, ids.size-1)
+    end
+
     def report_gpu_times(sums, label)
       sums.sort_by { |_,ms| -ms }.each { |name,ms| warn "%s %-24s %8.3f ms" % [label,name,ms] }
     end
@@ -101,21 +108,20 @@ module Citron
         warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
         pos = generated = 0
         full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
-        widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
-        widths.each do |width, mode|
-          while width > 1 && pos+width < ids.size
-            embedding.write_inputs(active,ids.slice(pos,width))
-            positions = (pos...pos+width).to_a.pack('L<*')
+        prefill_runs(graphs, ids, batch).chunk_while { |a,b| a[2] == b[2] }.each do |runs|
+          runs.each do |offset,width,mode|
+            embedding.write_inputs(active,ids.slice(offset,width))
+            positions = (offset...offset+width).to_a.pack('L<*')
             active[0...-1].each do |g,_,arena|
               arena[g.position*4,positions.bytesize] = positions
             end
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
-            pos += width
+            pos = offset + width
           end
-          if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
+          if runs.last[2] == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
             report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
             report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
           end

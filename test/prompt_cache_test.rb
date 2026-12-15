@@ -31,15 +31,29 @@ class PromptCacheTest < Minitest::Test
         @rows.first(n)
       end
     end
+    def draft_buffers = []
+  end
+
+  class FakeDraft
+    attr_reader :taps
+    def initialize = @taps = []
+    def run(buffers:, lifetime:) = yield(self)
+    def flush_injection; end
+    def inject(*, **); end
+    def snapshot = nil
+    def state_bytes = 0
   end
 
   def setup
     @sampling = Citron::Sampling.new
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
+  def with_cache(sessions: 4, ram_mib: 8192, draft: nil, capture: nil)
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:draft,sessions:sessions,ram_mib:ram_mib)
+    open = ->(*args, **kwargs, &ready) do
+      capture << [args,kwargs] if capture
+      ready.call(Target.new)
+    end
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
@@ -109,6 +123,39 @@ class PromptCacheTest < Minitest::Test
       timings.define_singleton_method(:finish_prompt) { progress << [:finish] }
       cache.generate([1,2,3,4],0,sampling:@sampling,seed:1,reuse:false,timings:timings)
       assert_equal [[:start,3,0],[:progress,3],[:finish]], progress
+    end
+  end
+
+  def test_bind_records_batch128_and_reuses_the_schedule_for_other_prompt_lengths
+    capture = []
+    Citron::Compute.stub(:cooperative?, false) do
+      with_cache(capture:capture) do |cache|
+        assert_equal 0,warm(cache,[1,2,3])
+        args,kwargs = capture.fetch(0)
+        assert_equal [nil,32768], args
+        assert_equal true, kwargs[:ordinary]
+        assert_equal 128, kwargs[:batch]
+        assert_equal 2, kwargs[:prompt_tokens]
+        assert_equal 2,warm(cache,[1,2,3,4,5])
+        assert_equal 1, capture.size, 'reused schedule should not rebuild the graphs'
+      end
+    end
+  end
+
+  def test_draft_verifier_bind_stays_on_batch32
+    capture = []
+    draft = FakeDraft.new
+    draft_factory = ->(*, **) { draft }
+    Citron::Compute.stub(:cooperative?, false) do
+      Citron::DraftGraph.stub(:new, draft_factory) do
+        with_cache(draft:Object.new, capture:capture) do |cache|
+          assert_equal 0,warm(cache,[1,2,3])
+          _,kwargs = capture.fetch(0)
+          assert_equal false, kwargs[:ordinary]
+          assert_equal 32, kwargs[:batch]
+          assert_equal 2, kwargs[:prompt_tokens]
+        end
+      end
     end
   end
 end

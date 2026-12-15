@@ -165,6 +165,12 @@ build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.gl
 build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
 build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 
+ABSMAX_SHADERS = qwen4_combine_norm qwen4_ffn_gate qwen4_ffn_input qwen4_ffn_reuse_gate \
+    qwen4_ffn_verify_input qwen4_mix_q8 qwen4_mixer_down qwen4_norm_decode \
+    qwen4_norm_prepare qwen4_norm_scalar qwen4_recurrent_pack qwen4_routed_wmma \
+    qwen4_ssm_gate_q8
+$(addprefix build/,$(addsuffix .spv,$(ABSMAX_SHADERS))): shaders/absmax.glsl
+
 all: build/qwen4_cutoff_prompt.spv
 
 build/qwen4_cutoff_prompt.spv: shaders/qwen4_cutoff.comp | build

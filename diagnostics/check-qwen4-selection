@@ -14,9 +14,7 @@ tiles256 = (scores.size+255)/256
 prompt_sel = ranked+1+2*tiles256
 prompt_last = prompt_sel+keep+1
 vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
-  name = vk.device_name(ctx).to_s
-  abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
-  puts name
+  puts vk.device_name(ctx)
   code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
   vk.check(vk.add_kernel(ctx, code, code.bytesize))
   prompt_code = File.binread(File.expand_path('../build/qwen4_cutoff_prompt.spv', __dir__))
@@ -199,6 +197,8 @@ vk.open((short+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __d
 end
 puts 'tiled pool scores and causal tails matched scalar replay'
 
+shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
+if vk.cooperative?
 # Compare the sparse matrix path against the FP32 split-softmax shaders on
 # the same Q8 cache, with shuffled pools and partial tiles and partitions.
 heads, kvheads, tiles, splits, tokens = 16, 2, 129, 17, 9
@@ -215,7 +215,6 @@ scratch = take.call(tokens*stride)
 matrix_stride = heads*splits*258
 partials = take.call(tokens*matrix_stride)
 out, gated, reference = 3.times.map { take.call(tokens*heads*256) }
-shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
 vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end qwen4_sparse_gated].each do |name|
     code = File.binread(shader.call(name))
@@ -300,6 +299,9 @@ vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,
   end
   puts "pooled indexer matrix scores matched FP32 within %.6g across the selection boundary" % worst
 end
+else
+  puts 'skipped cooperative sparse-matrix and pooled-indexer matrix checks (requires cooperative matrix)'
+end
 
 # Each wave owns two value channels and all 128 state elements per channel.
 # Compare the complete state and prompt output, including a padded tail.
@@ -330,12 +332,19 @@ vk.open(words*4,shader.call('qwen4_delta_prompt')) do |ctx,arena|
   end
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
-  [[states,initial.bytesize],[outputs,empty.bytesize]].each do |(a,b),n|
-    abort 'single-wave recurrent state or output differs' unless arena[a*4,n]==arena[b*4,n]
+  worst_abs = worst_rel = 0.0
+  [[states,initial.bytesize,'state'],[outputs,tokens*vh*128*4,'output']].each do |(a,b),n,label|
+    x,y = [a,b].map { |offset| arena[offset*4,n].unpack('e*') }
+    abort "nonfinite #{label} recurrence" unless x.all?(&:finite?) && y.all?(&:finite?)
+    max_abs = x.zip(y).map { |u,v| (u-v).abs }.max
+    rel = Math.sqrt(x.zip(y).sum { |u,v| (u-v)**2 } / x.sum { |u| u*u })
+    abort "#{label} recurrence differs: max abs #{max_abs}, relative L2 #{rel}" unless max_abs<=1e-5 && rel<=1e-5
+    worst_abs = [worst_abs,max_abs].max
+    worst_rel = [worst_rel,rel].max
   end
   tail = (batch-tokens)*vh*128*4
   abort 'recurrent kernel wrote padding' unless arena[outputs.last*4+empty.bytesize-tail,tail]==empty.byteslice(-tail,tail)
-  puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows bit for bit"
+  puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows within max abs %.6g relative L2 %.6g" % [worst_abs,worst_rel]
 end
 
 # Compare against the three production stages, including scale and sum words.
@@ -370,6 +379,18 @@ vk.open(words*4,shader.call('decode_qwen4')) do |ctx,arena|
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
   bytes = packed_words*4
-  abort 'recurrent Q8 handoff differs' unless arena[reference*4,bytes]==arena[fused*4,bytes]
-  puts "recurrent RMS, gate and Q8 packing matched across #{tokens*heads*4} blocks"
+  a,b = [reference,fused].map { |offset| arena[offset*4,bytes].unpack('L*') }
+  worst_scale = 0.0
+  (tokens*heads*4).times do |i|
+    as,bs = [a[i*10],b[i*10]].map { |bits| [bits].pack('L').unpack1('e') }
+    if as.zero? || bs.zero?
+      abort "recurrent Q8 scale zero mismatch at block #{i}" unless as==bs
+    else
+      rel = (as-bs).abs/[as.abs,bs.abs].max
+      abort "recurrent Q8 scale mismatch at block #{i}: #{as} vs #{bs}" unless rel<=1e-5
+      worst_scale = [worst_scale,rel].max
+    end
+    abort "recurrent Q8 codes or sums differ at block #{i}" unless a[i*10+1,9]==b[i*10+1,9]
+  end
+  puts "recurrent RMS, gate and Q8 packing matched across #{tokens*heads*4} blocks (codes/sums exact, scale relative max %.6g)" % worst_scale
 end

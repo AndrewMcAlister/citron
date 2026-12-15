@@ -1,0 +1,15 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "absmax.glsl"
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint src, dst32, dst16, info; } p;
+
+void main() {
+    uint row=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
+    float x=uintBitsToFloat(w[p.src+row*64+lane]);
+    w[p.dst32+row*64+lane]=floatBitsToUint(cluster_absmax(x,32));
+    w[p.dst16+row*64+lane]=floatBitsToUint(cluster_absmax(x,16));
+    if(lane==0) w[p.info+row]=gl_SubgroupSize;
+}

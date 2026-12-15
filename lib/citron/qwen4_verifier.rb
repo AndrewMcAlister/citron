@@ -312,14 +312,9 @@ module Citron
     def prefill(ids)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
-      offset = 0
-      widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
-      widths.each do |width,mode|
-        while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
-          yield(@position-width,width) if block_given?
-          offset += width
-        end
+      Qwen4PromptGraph.prefill_runs(@batch, @active.first.first.tail_modes, ids.size, fallback: true).each do |offset,width,mode|
+        forward(ids.slice(offset,width),mode,false)
+        yield(@position-width,width) if block_given?
       end
     end
 

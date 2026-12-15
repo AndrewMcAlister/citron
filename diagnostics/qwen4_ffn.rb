@@ -1,100 +1,57 @@
-require_relative '../lib/citron/weights'
-require_relative '../lib/citron/compute'
+require_relative '../lib/citron/qwen4'
 
 module Citron
-  # The first Qwen4 block has IQ2_XXS gate/up and IQ3_S down projections.
-  # Record either the routed experts alone or the full FFN with a live router.
-  class Qwen4FFN
-    attr_reader :x, :ids, :routing, :out, :mixture, :used, :experts, :dim
+  # One-token production FFN path with the real router, routed experts and
+  # shared expert. Uses the same compact tiles and qwen4_ffn_* kernels as
+  # serving so the saved layer captures validate the current gfx906 path.
+  class Qwen4FFN < Citron::Qwen4
+    attr_reader :x, :ids, :routing, :out, :residual, :inject, :used, :experts, :dim
 
-    def initialize(model, group, full:)
-      @model = model
-      @used = model.metadata.fetch('qwen4exp.expert_used_count')
-      @words = 0
-      @dispatches = []
-      @weights = []
-      gate, up, down = %w[gate up down].map { |s| weight("ffn_#{s}_exps", s == 'down' ? 'IQ3_S' : 'IQ2_XXS') }
-      @dim, ff, @experts = gate.last.dims
-      raise 'unsupported expert shapes' unless up.last.dims == gate.last.dims && down.last.dims == [ff, @dim, @experts]
-      raise 'invalid expert group size' unless group.positive? && @used % group == 0
-      @build = File.expand_path('../build', __dir__)
-      @tables = File.binread(File.join(@build, 'iq-tables.bin'))
-      @table = alloc(@tables.size / 4)
-      @x, @ids, @routing, hidden, @mixture = [@dim, @used, @used, @used*ff, @dim].map { |n| alloc(n) }
-
-      if full
-        logits = projection('ffn_gate_inp', @x, 'F32')
-        record(1, 1, 8, logits, @ids, @routing, @experts, @used)
-      end
-      (0...@used).step(group) do |first|
-        [0, 1].each do |op|
-          record(0, op.zero? ? group*ff : @dim, op, gate.first, up.first, down.first, @table,
-                 @x, @ids, @routing, hidden, @mixture, @dim, ff, first, group)
-        end
-      end
-      @out = @mixture
-      if full
-        g = projection('ffn_gate_shexp', @x, 'Q8_0')
-        u = projection('ffn_up_shexp', @x, 'Q8_0')
-        width = model.metadata.fetch('qwen4exp.expert_shared_feed_forward_length')
-        activation = alloc(width)
-        record(1, (width + 63)/64, 3, g, u, activation, width)
-        shared = projection('ffn_down_shexp', activation, 'Q8_0')
-        coefficient = projection('ffn_gate_inp_shexp', @x, 'F32')
-        @out = alloc(@dim)
-        record(1, (@dim + 63)/64, 9, @mixture, coefficient, shared, @out, @dim)
-      end
+    def initialize(model)
+      super(model, [], 1, batch: 1, split_ffn: true)
+      @layer = 0
+      @dim = meta('embedding_length')
+      @used = meta('expert_used_count')
+      @experts = meta('expert_count')
+      feed_forward = meta('expert_feed_forward_length')
+      shared_forward = meta('expert_shared_feed_forward_length')
+      raise 'unsupported Qwen4 FFN shape' unless @dim == 2048 && @used == 8 && @experts == 256 &&
+        feed_forward == 512 && shared_forward == 512
+      fetch = ->(name) { weight("ffn_#{name}.weight") }
+      gate, up, down, sg, su, sd = %w[gate_exps up_exps down_exps gate_shexp up_shexp down_shexp].map(&fetch)
+      router, shared_router = fetch.call('gate_inp'), fetch.call('gate_inp_shexp')
+      raise 'expected FP32 shared router' unless router[1].type == 'F32' && shared_router[1].type == 'F32'
+      formats = [gate, down, sg, sd].map { |w| tile_formats.fetch(w[1].type).first }
+      gf, df, sgf, sdf = formats
+      logits, @ids, @routing, input_q, hidden_q = [257,8,8,10*@dim/32,9*16*10].map { |words| reserve(8*words) }
+      @x = alloc(@dim)
+      @residual = alloc(4*@dim)
+      @inject = alloc(4)
+      @out = alloc(4*@dim)
+      route = [@x,router.first,shared_router.first,logits,input_q,@dim]
+      gates = [input_q,hidden_q,@ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),
+               sg.first,su.first,@dim,@table_offset,logits,@routing]
+      down_args = [hidden_q,@ids,@routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,
+                   @table_offset,@residual,@inject,@out,@dim,0]
+      @dispatches << [prompt_kernel('qwen4_ffn_input'),257+@dim/64,route+[0]*(16-route.size)]
+      @dispatches << [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates+[0]*(16-gates.size)]
+      @dispatches << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@dim/8,down_args+[0]*(16-down_args.size)]
     end
 
-    def run
-      Compute.open(@words * 4, File.join(@build, 'moe.spv')) do |ctx, arena|
-        name = Compute.device_name(ctx).to_s
-        raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
-        %w[decode q8_matvec f32_matvec].each do |kernel|
-          shader = File.binread(File.join(@build, "#{kernel}.spv"))
-          Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))
-        end
-        File.open(@model.path, 'rb') do |io|
-          @weights.each do |offset, tensor, bytes|
-            io.seek(tensor.offset)
-            arena[offset * 4, bytes] = Weights.read_exact(io, bytes)
-          end
-        end
-        arena[@table * 4, @tables.size] = @tables
-        @dispatches.each { |kernel, groups, params| Compute.record(ctx, kernel, params, groups) }
-        Compute.check(Compute.finish(ctx))
+    def run(input)
+      raise 'wrong FFN input size' unless input.bytesize == @dim*4
+      super() do |ctx, arena, name|
+        arena[@x*4,input.bytesize] = input
+        arena[@residual*4,4*@dim*4] = "\0"*(4*@dim*4)
+        arena[@inject*4,16] = "\0"*16
         yield ctx, arena, name
       end
     end
 
     private
 
-    def alloc(words)
-      offset = @words
-      @words += words
-      offset
-    end
-
-    def record(kernel, groups, *params)
-      @dispatches << [kernel, groups, (params + Array.new(16 - params.size, 0)).pack('L16')]
-    end
-
-    def weight(name, type)
-      t = @model.tensors.fetch("blk.0.#{name}.weight")
-      raise "expected #{type} for #{name}" unless t.type == type
-      bytes = Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
-      offset = alloc((bytes + 3) / 4)
-      @weights << [offset, t, bytes]
-      [offset, t]
-    end
-
-    def projection(name, x, type)
-      offset, t = weight(name, type)
-      cols, rows = t.dims
-      rows ||= 1
-      y = alloc(rows)
-      record(type == 'Q8_0' ? 2 : 3, rows, offset, x, y, cols)
-      y
+    def expert_stride(tensor)
+      Citron::Weights.row_size(tensor) * tensor.dims[1] / 4
     end
   end
 end

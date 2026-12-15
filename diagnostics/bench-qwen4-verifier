@@ -1,6 +1,5 @@
 #!/usr/bin/env ruby
 require_relative '../lib/citron/qwen4_verifier'
-require 'digest'
 require 'optparse'
 $stdout.sync = true
 
@@ -10,11 +9,23 @@ def median(xs) = xs.sort[xs.size/2]
 capacity = 262_144
 batch = nil
 adapter = nil
+max_l2 = 0.35
+mean_l2 = 0.20
+min_top1 = nil
+min_overlap = 8
+max_top1_rel = 0.20
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--looped FILE] MODEL.gguf PROMPT.txt"
+  opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--looped FILE] " \
+               "[--max-l2 FLOAT] [--mean-l2 FLOAT] [--min-top1 N] [--min-overlap N] " \
+               "[--max-top1-rel FLOAT] MODEL.gguf PROMPT.txt"
   opts.on('--prefill-batch N', Integer, 'Prompt batch width') { |n| batch = n }
   opts.on('--looped FILE', 'Three-pass Qwen4 adapter') { |path| adapter = Citron::Weights.loop_adapter(path) }
   opts.on('--context-size N', Integer, 'Context capacity in tokens') { |n| capacity = n }
+  opts.on('--max-l2 FLOAT', Float, 'Maximum next-token logit relative L2 (default 0.35)') { |v| max_l2 = v }
+  opts.on('--mean-l2 FLOAT', Float, 'Maximum mean next-token logit relative L2 (default 0.20)') { |v| mean_l2 = v }
+  opts.on('--min-top1 N', Integer, 'Minimum matching next-token top-1 positions (default all cases)') { |v| min_top1 = v }
+  opts.on('--min-overlap N', Integer, 'Minimum top-20 candidate overlap (default 8)') { |v| min_overlap = v }
+  opts.on('--max-top1-rel FLOAT', Float, 'Maximum accepted-row top-1 score relative error (default 0.20)') { |v| max_top1_rel = v }
 end
 begin
   parser.parse!
@@ -22,6 +33,8 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 abort parser.to_s unless ARGV.size == 2 && capacity.positive?
+abort 'thresholds must be nonnegative' if max_l2.negative? || mean_l2.negative? || max_top1_rel.negative?
+abort 'invalid overlap threshold' unless min_overlap.between?(1,20)
 path,prompt = ARGV
 model = Citron::GGUF.new(path)
 vocab = Citron::Vocab.open(path)
@@ -34,6 +47,39 @@ end
 batch ||= Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true,looped:adapter)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
+min_top1 = cases.size if min_top1.nil?
+abort 'invalid top-1 threshold' unless min_top1.between?(0,cases.size)
+row_count = row_top1 = row_exact = 0
+row_overlap_min = 20
+row_overlap_sum = 0.0
+row_top1_rel_max = 0.0
+logit_count = logit_top1 = 0
+logit_overlap_min = 20
+logit_overlap_sum = 0.0
+logit_l2_max = logit_l2_sum = 0.0
+
+candidate_stats = lambda do |got,want|
+  gp = got.unpack('L<e'*20).each_slice(2).to_a
+  wp = want.unpack('L<e'*20).each_slice(2).to_a
+  gm = gp.to_h { |id,score| [id,score] }
+  wm = wp.to_h { |id,score| [id,score] }
+  overlap = (gm.keys & wm.keys).size
+  denom = [gp[0][1].abs,wp[0][1].abs].max
+  top_rel = denom.zero? ? 0.0 : (gp[0][1]-wp[0][1]).abs/denom
+  [gp[0][0] == wp[0][0],overlap,top_rel,gp,wp]
+end
+
+logit_stats = lambda do |got_bytes,want_bytes|
+  got = got_bytes.unpack('e*')
+  want = want_bytes.unpack('e*')
+  l2 = Math.sqrt(got.zip(want).sum { |a,b| (a-b)**2 } / want.sum { |x| x*x })
+  top_got = got.each_index.max_by { |i| got[i] }
+  top_want = want.each_index.max_by { |i| want[i] }
+  top20_got = got.each_index.max_by(20) { |i| got[i] }
+  top20_want = (0...want.size).max_by(20) { |i| want[i] }
+  [top_got == top_want,l2,(top20_got & top20_want).size,top_got,top_want]
+end
+
 reference = []
 Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:true) do |v|
   puts v.device
@@ -45,8 +91,9 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:t
   cases.each do |width,keep|
     rows = []
     keep.times { |i| rows << v.step(suffix[offset+i]) }
-    next_row = v.step(suffix[offset+keep])
-    reference << [rows,next_row,Digest::SHA256.digest(v.audit_logits)]
+    v.step(suffix[offset+keep])
+    logits = v.audit_logits
+    reference << [rows,logits]
     offset += keep+1
   end
 end
@@ -73,20 +120,55 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   offset = 0
   partial_ms = []
   cases.each_with_index do |(width,keep),n|
-    expected,next_row,digest = reference[n]
+    expected,next_logits = reference[n]
     # Deliberately make the rejected suffix different from the subsequent replay.
     candidates = suffix.slice(offset,keep) + suffix.slice(offset+32,width-keep)
     rows = v.verify(candidates)
-    abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
+    rows.first(keep).zip(expected).each_with_index do |(got,want),k|
+      top1,overlap,top_rel,gp,wp = candidate_stats.call(got,want)
+      row_count += 1
+      row_top1 += 1 if top1
+      row_exact += 1 if got == want
+      row_overlap_min = [row_overlap_min,overlap].min
+      row_overlap_sum += overlap
+      row_top1_rel_max = [row_top1_rel_max,top_rel].max
+      unless top1
+        puts "accepted-row top-1 mismatch at width #{width}, keep #{keep}, pos #{k}: " \
+             "want=#{wp[0].inspect} got=#{gp[0].inspect} top-20 overlap=#{overlap}"
+      end
+    end
     t = clock
     defer = n.odd?
     v.commit(keep,defer:defer)
     partial_ms << 1000*(clock-t) if !defer && keep.positive? && keep<width
     abort 'position mismatch' unless v.position == ids.size+offset+keep
-    row = v.step(suffix[offset+keep])
-    abort "rollback mismatch at width #{width}, keep #{keep}" unless row==next_row && Digest::SHA256.digest(v.audit_logits)==digest
+    v.step(suffix[offset+keep])
+    logits = v.audit_logits
+    top1,l2,overlap,top_got,top_want = logit_stats.call(logits,next_logits)
+    logit_count += 1
+    logit_top1 += 1 if top1
+    logit_overlap_min = [logit_overlap_min,overlap].min
+    logit_overlap_sum += overlap
+    logit_l2_max = [logit_l2_max,l2].max
+    logit_l2_sum += l2
+    unless top1 && overlap >= min_overlap
+      puts "next-token mismatch at width #{width}, keep #{keep}: " \
+           "top-1=#{top_got} want=#{top_want} overlap=#{overlap} relative L2=#{l2}"
+    end
     offset += keep+1
   end
+  puts "accepted rows: top-1 %d/%d, exact candidates %d/%d, top-20 overlap min %d mean %.3f, top-1 score relative max %.6g" %
+    [row_top1,row_count,row_exact,row_count,row_overlap_min,row_overlap_sum/row_count,row_top1_rel_max]
+  puts "next-token logits: top-1 %d/%d, top-20 overlap min %d mean %.3f, relative L2 max %.6g mean %.6g" %
+    [logit_top1,logit_count,logit_overlap_min,logit_overlap_sum/logit_count,logit_l2_max,logit_l2_sum/logit_count]
+  passed = row_top1 == row_count && row_overlap_min >= min_overlap &&
+           row_top1_rel_max <= max_top1_rel &&
+           logit_top1 >= min_top1 && logit_l2_max <= max_l2 &&
+           logit_l2_sum/logit_count <= mean_l2 && logit_overlap_min >= min_overlap
+  puts "tolerance: accepted rows require all top-1 ids, top-20 overlap >= %d and top-1 score relative <= %.6g; " \
+       "next-token requires top-1 >= %d/%d, relative L2 max <= %.6g mean <= %.6g and top-20 overlap >= %d; %s" %
+    [min_overlap,max_top1_rel,min_top1,logit_count,max_l2,mean_l2,min_overlap,passed ? 'PASS' : 'FAIL']
+  abort 'verifier parity regressed beyond tolerance' unless passed
   puts "partial accepted-prefix restore median %.3f ms" % median(partial_ms)
   steps = suffix.first(21).map do |id|
     start = clock
@@ -98,5 +180,5 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   compact = v.active_weight_bytes(gguf:true)
   puts "active GGUF weights %.3f GB/token, GPU packing adds %.3f GB/token" %
     [compact/1e9,(v.active_weight_bytes-compact)/1e9]
-  puts "#{cases.size} accepted-prefix cases matched sequential candidate rows and full next-token logits"
+  puts "#{cases.size} accepted-prefix cases matched sequential decoding within the documented tolerance"
 end

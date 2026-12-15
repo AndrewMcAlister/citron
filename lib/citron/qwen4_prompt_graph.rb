@@ -80,10 +80,37 @@ module Citron
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
+    #
+    # Batch 128 is the gfx906 production width, so record fixed 32-, 31- and
+    # 8-row tails instead of deriving the short width from the first request.
+    # The 31-row tail preserves the remainder-127 schedule of the P2 baseline
+    # (three 32-row tails plus one 31-row tail). A reused PromptCache graph
+    # can then cover any remainder with at most seven width-1 fallback rows.
+    # Larger batches keep their first-request bulk and short schedules; a
+    # later request with another remainder falls back to width-1 rows for any
+    # unmatched suffix (up to batch-1 rows; 30 for the 32-row verifier/current
+    # short path).
     def self.tail_modes(batch, tokens=nil)
+      return [[32,14],[31,20],[8,21]] if batch == 128
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+    end
+
+    # Enumerate the prompt passes a recorded schedule performs over +tokens+.
+    # Without fallback, the caller consumes the unscheduled suffix one row at a
+    # time (Generation's decode path); with fallback, the final width-1 schedule
+    # covers every remaining token (Qwen4Verifier#prefill).
+    def self.prefill_runs(batch, tails, tokens, fallback: false)
+      widths = [[batch,1]] + tails
+      widths << [1,0] if fallback
+      offset = 0
+      widths.each_with_object([]) do |(width,mode),runs|
+        while width.positive? && offset+width <= tokens
+          runs << [offset,width,mode]
+          offset += width
+        end
+      end
     end
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)

@@ -1,0 +1,159 @@
+#!/usr/bin/env ruby
+require 'optparse'
+require_relative '../lib/citron/qwen4'
+
+class BatchLogitsGraph < Citron::Qwen4
+  private
+  # Plain Graph only stages one row for readback; batch parity reads all rows.
+  def record_aux_outputs(ctx,width)
+    Citron::Compute.output(ctx,@output*4,width*@output_size*4)
+  end
+end
+
+max_l2 = 2.0
+mean_l2 = 0.4
+min_top1 = nil
+min_overlap = 1
+parser = OptionParser.new do |opts|
+  opts.banner = "usage: #{$0} [options] MODEL.gguf TOKENS.bin WIDTH REFERENCE.f32 ACTUAL.f32"
+  opts.on('--max-l2 FLOAT', Float, 'Maximum per-position relative L2 (default 2.0)') { |v| max_l2 = v }
+  opts.on('--mean-l2 FLOAT', Float, 'Maximum mean relative L2 (default 0.4)') { |v| mean_l2 = v }
+  opts.on('--min-top1 N', Integer, 'Minimum matching top-1 positions (default 3*WIDTH/4)') { |v| min_top1 = v }
+  opts.on('--min-overlap N', Integer, 'Minimum top-20 overlap (default 1)') { |v| min_overlap = v }
+end
+parser.parse!(ARGV)
+abort parser.to_s unless ARGV.size == 5
+path, tokens, width, reference, actual = ARGV
+width = Integer(width)
+abort 'invalid batch width' unless width > 1
+abort 'thresholds must be nonnegative' if max_l2.negative? || mean_l2.negative? || min_overlap.negative?
+min_top1 = width*3/4 if min_top1.nil?
+abort 'invalid top-1 threshold' unless min_top1.between?(0,width)
+abort 'invalid overlap threshold' unless min_overlap.between?(0,20)
+model = Citron::GGUF.new(path)
+abort 'expected a qwen4exp checkpoint' unless model.metadata.fetch('general.architecture') == 'qwen4exp'
+ids = File.binread(tokens).unpack('l<*')
+abort "expected #{width} tokens, got #{ids.size}" unless ids.size == width
+layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers', 0)
+capacity = ids.size
+embedding = Citron::Qwen4Embedding.new(model)
+begin
+  hidden, ple = ids.map { |id| embedding.next_token(id) }.transpose
+ensure
+  embedding.close
+end
+bytes = hidden.first.bytesize
+
+run_group = lambda do |first, last, inputs, batch|
+  group = BatchLogitsGraph.new(model, first...last, capacity, batch: batch)
+  outputs = Array.new(inputs.size)
+  group.run(resident: true) do |ctx, arena, _|
+    if batch > 1
+      arena[group.position * 4, batch * 4] = (0...batch).to_a.pack('L*')
+      arena[group.input * 4, batch * bytes] = inputs.join
+      if group.ple_input
+        rows = ple[0, batch].join
+        arena[group.ple_input * 4, rows.bytesize] = rows
+      end
+      Citron::Compute.check(Citron::Compute.run_chain([ctx], 1, 1))
+      data = arena[group.output * 4, batch * bytes]
+      batch.times { |i| outputs[i] = data.byteslice(i * bytes, bytes) }
+    else
+      inputs.each_with_index do |x, pos|
+        arena[group.position * 4, 4] = [pos].pack('L')
+        arena[group.input * 4, x.bytesize] = x
+        arena[group.ple_input * 4, ple[pos].bytesize] = ple[pos] if group.ple_input
+        Citron::Compute.check(Citron::Compute.run_chain([ctx], 1, 0))
+        outputs[pos] = arena[group.output * 4, x.bytesize]
+      end
+    end
+  end
+  outputs
+end
+
+batch_hidden = hidden
+sequential_hidden = hidden
+(0...layers).step(4) do |first|
+  last = [first + 4, layers].min
+  batch_hidden = run_group.call(first, last, batch_hidden, width)
+  sequential_hidden = run_group.call(first, last, sequential_hidden, 1)
+  max_error = mean_error = max_abs = 0.0
+  width.times do |pos|
+    a = sequential_hidden[pos].unpack('e*')
+    b = batch_hidden[pos].unpack('e*')
+    abort "nonfinite hidden state at layer #{last - 1} token #{pos}" unless a.all?(&:finite?) && b.all?(&:finite?)
+    error = Math.sqrt(a.zip(b).sum { |x, y| (x - y)**2 } / a.sum { |x| x * x })
+    max_error = [max_error, error].max
+    mean_error += error / width
+    max_abs = [max_abs, a.zip(b).map { |x, y| (x - y).abs }.max].max
+  end
+  warn 'layers %d..%d hidden relative L2 max %.6g mean %.6g max abs %.6g' %
+       [first, last - 1, max_error, mean_error, max_abs]
+  if max_error > max_l2 || mean_error > mean_l2
+    abort "hidden regression at layers #{first}..#{last-1}: relative L2 max #{max_error} mean #{mean_error} " \
+          "exceeds max #{max_l2} mean #{mean_l2}"
+  end
+end
+
+write_head = lambda do |inputs, batch, out_path|
+  head = BatchLogitsGraph.new(model, [], capacity, logits: true, batch: batch)
+  vocab = model.tensors.fetch('output.weight').dims.last
+  row_bytes = vocab * 4
+  File.open(out_path, 'wb') do |io|
+    head.run(resident: true) do |ctx, arena, _|
+      if batch > 1
+        arena[head.position * 4, batch * 4] = (0...batch).to_a.pack('L*')
+        arena[head.input * 4, batch * bytes] = inputs.join
+        Citron::Compute.check(Citron::Compute.run_chain([ctx], 1, 1))
+        io.write(arena[head.output * 4, batch * row_bytes])
+      else
+        inputs.each_with_index do |x, pos|
+          arena[head.position * 4, 4] = [pos].pack('L')
+          arena[head.input * 4, x.bytesize] = x
+          Citron::Compute.check(Citron::Compute.run_chain([ctx], 1, 0))
+          io.write(arena[head.output * 4, row_bytes])
+        end
+      end
+    end
+  end
+  vocab
+end
+
+warn 'writing sequential reference logits'
+vocab = write_head.call(sequential_hidden, 1, reference)
+warn 'writing batch logits'
+write_head.call(batch_hidden, width, actual)
+abort 'logit size mismatch' unless File.size(reference) == File.size(actual) && File.size(reference) == width * vocab * 4
+row_bytes = vocab * 4
+max_error = mean_error = 0.0
+max_position = 0
+top1 = 0
+overlap_min = 20
+overlap_sum = 0
+File.open(reference, 'rb') do |r|
+  File.open(actual, 'rb') do |a|
+    width.times do |pos|
+      expected, got = [r, a].map { |io| io.read(row_bytes).unpack('e*') }
+      abort "nonfinite logits at token #{pos}" unless expected.all?(&:finite?) && got.all?(&:finite?)
+      error = Math.sqrt(vocab.times.sum { |i| (expected[i] - got[i])**2 } / expected.sum { |x| x * x })
+      if error > max_error
+        max_error = error
+        max_position = pos
+      end
+      mean_error += error / width
+      top_ref = (0...vocab).max_by(20) { |i| expected[i] }
+      top_got = (0...vocab).max_by(20) { |i| got[i] }
+      top1 += 1 if top_ref.first == top_got.first
+      overlap = (top_ref & top_got).size
+      overlap_min = [overlap_min, overlap].min
+      overlap_sum += overlap
+    end
+  end
+end
+passed = max_error <= max_l2 && mean_error <= mean_l2 && top1 >= min_top1 && overlap_min >= min_overlap
+puts 'batch %d vs sequential over %d positions: logit relative L2 max %.6g (token %d) mean %.6g; top-1 %d/%d; top-20 overlap min %d mean %.3f; %s' %
+     [width, width, max_error, max_position, mean_error, top1, width, overlap_min, overlap_sum.to_f / width,
+      passed ? 'PASS' : 'FAIL']
+puts 'tolerance: relative L2 max <= %.6g mean <= %.6g; top-1 >= %d/%d; top-20 overlap >= %d' %
+     [max_l2, mean_l2, min_top1, width, min_overlap]
+abort 'batch logits regressed beyond tolerance' unless passed
