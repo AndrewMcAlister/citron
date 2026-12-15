@@ -18,13 +18,15 @@ At a glance:
 - Ordinary greedy decode on the 35-token smoke prompt is 69.80 tok/s.
 - On the fixed 64K prompt at batch 32, ordinary prefill is 213.5 tok/s and
   decode is 67.5 tok/s (medians with the measured stage uninstrumented).
+- The 2026-12-15 P2 three-run sweep selects batch 128 for ordinary gfx906 64K
+  prompts: median prefill 237.8 tok/s (English) and 238.5 tok/s (Python) vs
+  216.1/215.8 at batch 32 (+10.0%/+10.5%); median decode 70.9 tok/s on both.
 - DFlash2 is parked: its best width was 65.98 tok/s, because verification on
   gfx906 costs more than the draft saves. Qwen4 MTP is also parked; Citron has
   no MTP path and it would share the same verifier bottleneck.
-- The next work is an ordinary-path 64K baseline, a cheap prefill-width sweep,
-  gfx906-native tiled matrix kernels, decode profiling/fusion, long-context
-  memory work, and Windows/build hardening. No speculative-decoding work is
-  scheduled.
+- The next work is gfx906-native tiled matrix kernels, decode profiling/fusion,
+  long-context memory work, and Windows/build hardening. The P0 baseline and
+  P2 width sweep are complete; no speculative-decoding work is scheduled.
 
 The running no-draft server is the live service (`citron`, managed by NSSM) and
 must be left alone outside an approved maintenance window:
@@ -310,6 +312,7 @@ batch 64, and the 65,023-token prefill remainder (127) was handled by the
 32/31 tails. Decode at b128 (65.2 tok/s) is below b32 (68.6 tok/s), so the
 10% prefill gate is met on this run but the no-decode-regression part needs
 three-run medians and the Python prompt before changing the gfx906 default.
+The 2026-12-15 three-run sweep below clears that gate.
 
 Root cause of the batch-128 failure: `Qwen4#schedule_projection` skipped the
 `hc_attn_up` and `hc_ffn_up` projections whenever `@prefill_mix` matched at
@@ -322,6 +325,59 @@ up-projection suppression in `lib/citron/qwen4.rb`; the generated b128
 schedule now contains both `qwen4_panel1_prompt` up projections, matching
 batch 64. A shortened 1,351-token prompt also passes at b128 (252.1 tok/s vs
 214.2 tok/s at b64) and recovers all planted codes.
+
+#### P2 three-run sweep results (2026-12-15)
+
+The 2026-12-15 maintenance window ran three repeats per prompt and width in a
+balanced order (plain CLI, no draft, no profiling) and clears the P2 gate. Both
+prompts were run from empty cache at context 65,536 with output limit 128, seed
+42, temperature 0, top-p 0.95, top-k 20, min-p 0, presence penalty 0 and
+repetition penalty 1. This was on the AMD Radeon Pro VII with driver
+31.0.21921.1000 (2024-08-19) and Ruby 3.4.12. The frozen English prompt
+(`build\verifier\strata-english.prompt`, 65,024 tokens, CRLF, 275,405 bytes) has
+SHA-256 `2d97928b0f4e9ad75aeed47a5645cc15b5edf352f45514482726816b1c804a99`; the
+frozen Python prompt (`build\verifier\strata-code.prompt`, 65,024 tokens, CRLF,
+275,463 bytes) is the Strata `code/65024-r0.json` trial-zero prompt at commit
+`5a2a4d3`, rendered by `Sampling#format_prompt` and has SHA-256
+`624d605d782447476b1d4acb9a6614e9a6675eb6aaa43cf185bc9363af587de7`.
+Scripts, logs, outputs and the per-run TSV are local under `build/iterate`
+(`make-prompts.rb`, `run-p2-sweep.ps1`, `p2-sweep-progress.tsv`, `gfx906-p2-*`).
+
+| Prompt | Batch | Prefill wall, runs → median | Prefill tok/s median (spread) | Decode tok/s median (spread) | Arenas | Load median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| English | 32 | 299.656, 304.060, 300.931 → 300.931 s | 216.10 (1.48%) | 68.60 (3.79%) | 22.829 GiB | 19.740 s |
+| English | 64 | 280.758, 280.258, 280.309 → 280.309 s | 232.00 (0.17%) | 68.64 (4.66%) | 22.274 GiB | 20.127 s |
+| English | 128 | 273.497, 272.669, 273.421 → 273.421 s | 237.80 (0.34%) | 70.85 (1.37%) | 22.326 GiB | 20.924 s |
+| Python | 32 | 302.826, 301.329, 301.051 → 301.329 s | 215.80 (0.60%) | 70.02 (9.51%) | 22.829 GiB | 19.264 s |
+| Python | 64 | 279.832, 280.016, 279.729 → 279.832 s | 232.40 (0.13%) | 70.14 (0.86%) | 22.274 GiB | 19.958 s |
+| Python | 128 | 272.737, 272.553, 272.611 → 272.611 s | 238.50 (0.08%) | 70.95 (2.76%) | 22.326 GiB | 20.115 s |
+
+All 18 runs exited 0 on the Radeon Pro VII, prefilled the same 65,023 prompt
+positions (the 127-token b128 remainder via 32/31 tails), generated 128 tokens
+and recovered all three planted codes; no log contains an error pattern. Each
+same-prompt/same-width triple is byte-identical. Different widths produce
+different continuations (first difference from b32: English at character 197
+for b64 and 140 for b128; Python at 682 for b64 and 162 for b128), but all
+still recover every code. Output hashes (same for all three repeats):
+
+| Prompt | Batch | Output bytes | Output SHA-256 |
+| --- | ---: | ---: | --- |
+| English | 32 | 528 | `bf50e4a2e1090baa8bdaa0e05fa78aad223ccbed1af6efc1a50afe8b3cb53976` |
+| English | 64 | 529 | `fb804541df84ff013419eab99a3240559f61bed5653575a655fa89b39d0f6d7e` |
+| English | 128 | 519 | `83544ea3002fb4b26190fbc86df1eb351a31ca32750c50a6878cd08d976154fa` |
+| Python | 32 | 706 | `09c5b686f34e1d68a5a74314edd4c22a3acb798104cc544eee2c2ae27249ada0` |
+| Python | 64 | 698 | `8c29f10665fc9826f59953181ffa47c9f5ffebdae27bcd7a4ddf1471becaffa6` |
+| Python | 128 | 698 | `658764496cdf05e0d46105c0809987a3279cd8c47c7b306ebcba219af077b7bf` |
+
+The English b32 output hash matches the P0 baseline, and the b64/b128 hashes
+match the 2026-12-14 fixed single-run outputs exactly. b128 prefill is 10.04%
+faster than b32 on English (237.80 vs 216.10 tok/s) and 10.52% faster on Python
+(238.50 vs 215.80), while b64 reaches only 7.36% and 7.69%. b128 decode medians
+are 70.85 vs 68.60 tok/s on English and 70.95 vs 70.02 on Python, so there is
+no decode regression (the b32 Python spread includes one 63.5 tok/s outlier);
+b128 also uses 0.503 GiB less arena than b32. Decision: make batch 128 the
+default in `Qwen4.prefill_batch` for ordinary gfx906 prompts of at least 4,096
+tokens, keeping 32 for short prompts, tails and verifier rows.
 
 ### P3 — Decode path profiling, attention, and dispatch fusion
 
@@ -507,18 +563,13 @@ during this planning task.
 | 2026-12-14 | Fix gfx906 batch-128 packed-mixer path | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
 | 2026-12-14 | Keep gfx906 prefill batch default at 32 for now | b128 single run was 11.2% faster in prefill than b32 but 65.2 vs 68.6 tok/s decode; repeat medians and Python prompt still needed |
 | 2026-12-15 | Drop `--gpu 0` from the service; auto-select Radeon | LocalSystem Vulkan enumeration put the Radeon 780M iGPU at GPU 0 and Pro VII at GPU 1, causing service decode ~20 tok/s / prefill ~94 tok/s vs ~72 tok/s decode on Pro VII |
+| 2026-12-15 | Set gfx906 ordinary 64K prefill default to batch 128 | Three-run medians on both frozen prompts: 237.8/238.5 tok/s vs 216.1/215.8 at b32 (+10.0%/+10.5%), decode 70.9/70.9 vs 68.6/70.0 (no regression); b64 only +7.4%/+7.7%; keep 32 for short prompts, tails and verifiers |
 
 ## Open questions
 
-- Use one fixed prompt or both frozen English and Python prompts for the
-  primary acceptance? Minimum: English; add Python before declaring a win.
 - Which Windows GPU telemetry is reliable on this workstation? Until verified,
   use arena logs, wall-clock timings, and repeated runs rather than board-wide
   counters.
-- Do batch widths 64 and 128 handle all 64K tails and sparse-attention window
-  boundaries correctly? Single frozen-prompt runs pass for 64/128 (including
-  the 127-token remainder via 32/31 tails); repeat runs and the Python prompt
-  remain to confirm stability.
 - Are there any output differences caused by the current `absmax` workaround at
   long context? P6 must answer this before the port is considered complete.
 

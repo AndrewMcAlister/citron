@@ -18,9 +18,11 @@ module Citron
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
-      # Without cooperative matrix, gfx906 takes the generic prompt kernels;
-      # batch 32 is the verified width for that path.
-      return 32 unless Citron::Compute.cooperative?
+      # Without cooperative matrix, gfx906 uses the generic prompt kernels.
+      # Three-run 64K medians select batch 128 for ordinary prompts (10.0-10.5%
+      # faster prefill than 32 with no decode regression); verifiers keep the
+      # verified 32-row path.
+      return verifier ? 32 : 128 unless Citron::Compute.cooperative?
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
