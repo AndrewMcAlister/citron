@@ -6,7 +6,9 @@ Scope: ordinary Qwen4-35B-A3B serving at a 64K context on a Radeon Pro VII
 (gfx906, 32 GB, wave64, Vulkan without `VK_KHR_cooperative_matrix`).
 
 Runtime: Vulkan, not ROCm. Citron's extension links `Vulkan::Vulkan`, its
-shaders are GLSL/SPIR-V, and `--gpu 0` selects a Vulkan physical device. The
+shaders are GLSL/SPIR-V, and `--gpu INDEX` selects a Vulkan physical device
+(omit it to auto-select the preferred supported Radeon; Vulkan device order can
+differ between desktop and service sessions). The
 HIP/ROCm toolchain is used only by the optional `rake hip`
 `diagnostics/bench_cu_split.hip` benchmark; it is not part of serving, model
 loading, or the DFlash2 path.
@@ -504,6 +506,7 @@ during this planning task.
 | 2026-12-14 | Establish fixed 64K baseline at batch 32 | Prefill median 213.5 tok/s (profiling off; 186.3 tok/s with full profile overhead); decode 67.485 tok/s; all six outputs hash identically |
 | 2026-12-14 | Fix gfx906 batch-128 packed-mixer path | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
 | 2026-12-14 | Keep gfx906 prefill batch default at 32 for now | b128 single run was 11.2% faster in prefill than b32 but 65.2 vs 68.6 tok/s decode; repeat medians and Python prompt still needed |
+| 2026-12-15 | Drop `--gpu 0` from the service; auto-select Radeon | LocalSystem Vulkan enumeration put the Radeon 780M iGPU at GPU 0 and Pro VII at GPU 1, causing service decode ~20 tok/s / prefill ~94 tok/s vs ~72 tok/s decode on Pro VII |
 
 ## Open questions
 

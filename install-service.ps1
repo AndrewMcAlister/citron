@@ -1,11 +1,16 @@
 # Install (or update) Citron as a Windows service using NSSM.
 #
 #   powershell -ExecutionPolicy Bypass -File install-service.ps1
-#   ... -Model D:\Models\model.gguf -ContextSize 65536 -GpuIndex 0 -Port 8080
+#   ... -Model D:\Models\model.gguf -ContextSize 65536 -Port 8080
 #
 # The service runs bin\citron from this directory as LocalSystem, starts on boot,
 # restarts on failure, and writes logs to .\logs. Re-run after a code or model
 # change to reinstall and restart it.
+#
+# By default (-GpuIndex -1) Citron selects the preferred supported Radeon GPU.
+# Pass -GpuIndex N only to force a specific Vulkan physical device; the Vulkan
+# device order under LocalSystem can differ from the interactive desktop session
+# (for example, an integrated GPU may appear before a discrete card).
 #
 # Requires Administrator; the script re-launches itself elevated.
 param(
@@ -15,7 +20,7 @@ param(
     [string] $HostAddress      = '127.0.0.1',
     [int]    $Port             = 8080,
     [int]    $ContextSize      = 65536,
-    [int]    $GpuIndex         = 0,
+    [int]    $GpuIndex         = -1,
     [string] $Ruby             = '',
     [string] $Nssm             = '',
     [int]    $HealthTimeoutSec = 300
@@ -98,10 +103,12 @@ trap {
 }
 
 $listen = if ($HostAddress -match ':') { "[$HostAddress]:$Port" } else { "${HostAddress}:$Port" }
-$appParameters = "bin/citron --listen `"$listen`" --model `"$Model`" --context-size $ContextSize --gpu $GpuIndex"
+$gpuArgument = if ($GpuIndex -ge 0) { " --gpu $GpuIndex" } else { '' }
+$appParameters = "bin/citron --listen `"$listen`" --model `"$Model`" --context-size $ContextSize$gpuArgument"
 Write-Host "service   : $ServiceName"
 Write-Host "model     : $Model"
 Write-Host "listen    : $listen"
+Write-Host "gpu       : $(if ($GpuIndex -ge 0) { $GpuIndex } else { 'auto' })"
 Write-Host "arguments : $appParameters"
 # --- replace any existing service
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
