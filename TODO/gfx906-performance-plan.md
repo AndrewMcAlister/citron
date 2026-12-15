@@ -1,7 +1,8 @@
 # gfx906 / Qwen4 performance plan
 
-Status: proposed
+Status: active (P0 and P2 complete; P1 next)
 Created: 2026-12-14
+Updated: 2026-12-15
 Scope: ordinary Qwen4-35B-A3B serving at a 64K context on a Radeon Pro VII
 (gfx906, 32 GB, wave64, Vulkan without `VK_KHR_cooperative_matrix`).
 
@@ -24,22 +25,49 @@ At a glance:
 - DFlash2 is parked: its best width was 65.98 tok/s, because verification on
   gfx906 costs more than the draft saves. Qwen4 MTP is also parked; Citron has
   no MTP path and it would share the same verifier bottleneck.
-- The next work is gfx906-native tiled matrix kernels, decode profiling/fusion,
-  long-context memory work, and Windows/build hardening. The P0 baseline and
-  P2 width sweep are complete; no speculative-decoding work is scheduled.
+- The next work is P1 gfx906-native tiled matrix kernels, followed by decode
+  profiling/fusion, long-context memory work, and Windows/build hardening. The
+  P0 baseline and P2 width sweep are complete; no speculative-decoding work is
+  scheduled.
 
-The running no-draft server is the live service (`citron`, managed by NSSM) and
-must be left alone outside an approved maintenance window:
+## Completed work (as of 2026-12-15)
+
+- **P0 baseline:** gfx906 port checkpoint `0901f1e`; fixed 64K English prompt
+  and three-run baseline at batch 32 recorded under Current baseline (prefill
+  213.5 tok/s, decode 67.485 tok/s, 22.829 GiB arenas).
+- **P2 prefill width sweep:** batch-128 projection-schedule fix `16d0ce9`;
+  three-run sweep on the frozen English and Python prompts at batches 32, 64
+  and 128; four runs that overlapped the client service `entity_in_the_shed`
+  were rerun cleanly with both services stopped; default set to batch 128 in
+  `15f1a90`; clean-rerun provenance and revised medians recorded in `e7424fb`.
+  b128 clears the gate: +10.30% English / +10.52% Python prefill vs b32, no
+  decode regression, identical outputs within each width, and 0.503 GiB less
+  arena.
+- **Validation:** all 18 final sweep runs exited 0, prefilled 65,023 tokens,
+  generated 128 tokens, recovered all planted codes and produced the expected
+  per-width hashes; `rake test` passed 34 runs / 243 assertions with 0 failures,
+  0 errors and 0 skips after the final code change.
+- **Service configuration:** `149cb1b` removed `--gpu 0` from the `citron`
+  service so LocalSystem auto-selects the Radeon Pro VII. At the end of the
+  2026-12-15 maintenance window `citron` is Running (Automatic) and
+  `entity_in_the_shed` is Stopped (Automatic); stop `entity_in_the_shed` before
+  exclusive-GPU benchmarks because it starts on boot.
+
+The no-draft production server is the live service (`citron`, managed by NSSM)
+and must be left alone outside an approved maintenance window:
 
 ```text
-Service citron, NSSM (PID 24116 after the 2026-12-14 baseline window)
-"C:\Ruby34-x64\bin\ruby.exe" bin/citron --listen "127.0.0.1:8080" --model "D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf" --context-size 65536 --gpu 0
+Service citron, NSSM, Automatic
+"C:\Ruby34-x64\bin\ruby.exe" bin/citron --listen "127.0.0.1:8080" --model "D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf" --context-size 65536
 http://127.0.0.1:8080/
 ```
 
+Since `149cb1b` the service omits `--gpu`, so LocalSystem Vulkan auto-selects
+the Radeon Pro VII instead of taking whatever device is enumerated first.
 Experiments that need the whole GPU require a maintenance window. Stop and
-restart the service only with the owner's approval, and restore the exact
-configuration above (no `--draft`) when the experiment is finished.
+restart the service only with the owner's approval, verify both `citron` and
+`entity_in_the_shed` are stopped (ports 8080 and 5005 closed), and restore the
+exact configuration above (no `--draft`) when the experiment is finished.
 
 ## Current baseline
 
@@ -394,6 +422,11 @@ b128 also uses 0.503 GiB less arena than b32. Decision: make batch 128 the
 default in `Qwen4.prefill_batch` for ordinary gfx906 prompts of at least 4,096
 tokens, keeping 32 for short prompts, tails and verifier rows.
 
+Status (2026-12-15): P2 is complete. Commits: `16d0ce9` (b128 schedule fix),
+`15f1a90` (batch-128 default) and `e7424fb` (clean-rerun audit and medians).
+All 18 final sweep runs exited 0 with expected hashes/codes, and `rake test`
+passed 34 runs / 243 assertions (0 failures, 0 errors, 0 skips).
+
 ### P3 — Decode path profiling, attention, and dispatch fusion
 
 Decode is about 14.3 ms/token on the short prompt and will be slower at 64K as
@@ -496,8 +529,8 @@ proves the cost.
 
 | Order | Task | Reason | Exit condition |
 | ---: | --- | --- | --- |
-| 1 | P0: checkpoint and 64K baseline | Establishes the comparison and prevents tuning to a short prompt | Reproducible baseline within 3% |
-| 2 | P2: prefill width sweep | No kernel rewrite; may recover prompt throughput immediately | Keep 32 or document a better width |
+| 1 | P0: checkpoint and 64K baseline (done 2026-12-14) | Establishes the comparison and prevents tuning to a short prompt | Reproducible baseline within 3% (checkpoint `0901f1e`) |
+| 2 | P2: prefill width sweep (done 2026-12-15) | No kernel rewrite; may recover prompt throughput immediately | Batch 128 default (+10.3%/+10.5% prefill, no decode regression; `15f1a90`) |
 | 3 | P1: native gfx906 matrix kernel | Largest expected structural win | Gate met, or stop and document the failed approach |
 | 4 | P3: decode profile and fusions | Decode dominates latency after prefill | Gate met at 64K |
 | 5 | P4: long-context memory/layout | Only worth changing after attention costs are known | Stable 64K and a measured gain |
@@ -506,13 +539,16 @@ proves the cost.
 
 P6 runs alongside every item, not only at the end. Do not start P1 before the
 P0 baseline exists, and do not reopen DFlash2 or MTP while these gates are
-open.
+open. Order 1 (P0) and order 2 (P2) are complete as of 2026-12-15; next is
+order 3 (P1).
 
 ## Measurement recipe
 
-Run benchmarks from a maintenance window with no other GPU workload. The live
-server command above is the production configuration, but benchmark runs use
-the CLI so they can be started and stopped deterministically.
+Run benchmarks from a maintenance window with no other GPU workload; verify
+both `citron` and `entity_in_the_shed` are `Stopped` and ports 8080/5005 are
+closed before starting. The live server command above is the production
+configuration, but benchmark runs use the CLI so they can be started and
+stopped deterministically.
 
 Use the frozen Strata English or Python prompt from `benchmark.md` (65,024
 tokens) or a fixed local 64K-token prompt. Record its hash. With a 65,536
@@ -546,8 +582,15 @@ sampling settings, and output limit for every revision.
 These are local, outside the Git checkout unless noted. Do not delete anything
 during this planning task.
 
-- **Live server:** leave the NSSM service `citron` (no-draft 64K configuration)
-  untouched outside an approved maintenance window.
+- **Live server:** `citron` is Running (Automatic) in the no-draft 64K
+  configuration; leave it untouched outside an approved maintenance window.
+  `entity_in_the_shed` is Stopped (Automatic); keep it stopped during exclusive
+  GPU benchmarks.
+- **P2 sweep artifacts:** local under `build/iterate/`: `run-p2-sweep.ps1`,
+  `p2-sweep-progress.tsv`, `gfx906-p2-*`; clean-rerun script/logs
+  `run-p2-entity-rerun.ps1`, `p2-entity-rerun-progress.tsv` and
+  `p2-entity-rerun-scheduler.log`; original logs/outputs archived under
+  `entity-overlap-originals/`. Keep them with the benchmark evidence.
 - **DFlash2 artifacts:** `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-BF16.gguf`
   and `D:\Models\Qwen4\Qwen4-35B-A3B-DFlash2-Q8_0.gguf` are unused by the live
   server. Retain them until the plan closes, then remove only with explicit
@@ -561,9 +604,9 @@ during this planning task.
   separate cleanup decision.
 - **MTP GGUF:** leave the original file untouched. It was inspected only; do
   not overwrite it or quantize it in place.
-- **New plan:** `TODO/gfx906-performance-plan.md` should be committed as
-  documentation. No model, generated prompt, or benchmark output belongs in
-  the repository.
+- **Plan doc:** `TODO/gfx906-performance-plan.md` is committed as
+  documentation and updated through 2026-12-15. No model, generated prompt, or
+  benchmark output belongs in the repository.
 
 ## Decision log
 
@@ -575,11 +618,12 @@ during this planning task.
 | 2026-12-14 | Focus on ordinary prefill/decode | Largest available gain without speculative complexity |
 | 2026-12-14 | Commit the gfx906 port as checkpoint `0901f1e` | Clean baseline before performance changes |
 | 2026-12-14 | Establish fixed 64K baseline at batch 32 | Prefill median 213.5 tok/s (profiling off; 186.3 tok/s with full profile overhead); decode 67.485 tok/s; all six outputs hash identically |
-| 2026-12-14 | Fix gfx906 batch-128 packed-mixer path | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
+| 2026-12-14 | Fix gfx906 batch-128 packed-mixer path (`16d0ce9`) | Guard `@prefill_mix` up-projection suppression with `coopmat?` so hc_attn_up/hc_ffn_up run when `qwen4_hc_wmma` is unavailable; 64K b128 now correct at 238.2 tok/s |
 | 2026-12-14 | Keep gfx906 prefill batch default at 32 for now | b128 single run was 11.2% faster in prefill than b32 but 65.2 vs 68.6 tok/s decode; repeat medians and Python prompt still needed |
-| 2026-12-15 | Drop `--gpu 0` from the service; auto-select Radeon | LocalSystem Vulkan enumeration put the Radeon 780M iGPU at GPU 0 and Pro VII at GPU 1, causing service decode ~20 tok/s / prefill ~94 tok/s vs ~72 tok/s decode on Pro VII |
-| 2026-12-15 | Set gfx906 ordinary 64K prefill default to batch 128 | Three-run medians on both frozen prompts: 237.8/238.5 tok/s vs 215.6/215.8 at b32 (+10.3%/+10.5%), decode 70.9/70.9 vs 69.1/70.0 (no regression); b64 only +7.6%/+7.7%; keep 32 for short prompts, tails and verifiers |
-| 2026-12-15 | Rerun the four entity-overlap P2 runs after stopping `entity_in_the_shed` | First four scheduled r1 runs overlapped the client service; clean reruns had identical output hashes and similar rates |
+| 2026-12-15 | Drop `--gpu 0` from the service; auto-select Radeon (`149cb1b`) | LocalSystem Vulkan enumeration put the Radeon 780M iGPU at GPU 0 and Pro VII at GPU 1, causing service decode ~20 tok/s / prefill ~94 tok/s vs ~72 tok/s decode on Pro VII |
+| 2026-12-15 | Set gfx906 ordinary 64K prefill default to batch 128 (`15f1a90`) | Three-run medians on both frozen prompts: 237.8/238.5 tok/s vs 215.6/215.8 at b32 (+10.3%/+10.5%), decode 70.9/70.9 vs 69.1/70.0 (no regression); b64 only +7.6%/+7.7%; keep 32 for short prompts, tails and verifiers |
+| 2026-12-15 | Rerun the four entity-overlap P2 runs after stopping `entity_in_the_shed` | First four scheduled r1 runs overlapped the client service; clean reruns had identical output hashes and similar rates; recorded in `e7424fb` |
+| 2026-12-15 | Validate P2 default and test suite | All 18 final P2 runs exited 0 with expected hashes/codes; `rake test` passed 34 runs, 243 assertions, 0 failures/errors/skips |
 
 ## Open questions
 
