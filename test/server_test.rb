@@ -230,6 +230,29 @@ class ServerTest < Minitest::Test
     end
   end
 
+  Model = Struct.new(:metadata)
+
+  def test_model_name_replaces_src_placeholder_with_base_model
+    path = 'D:/Models/Swift-Qwen4-35B-A3B-Q4_K_M/Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf'
+    model = Model.new({'general.architecture' => 'qwen4exp', 'general.name' => 'Src'})
+    assert_equal 'Qwen4-35B-A3B', Citron::Server.model_name(path, model)
+  end
+
+  def test_model_name_keeps_metadata_names
+    model = Model.new({'general.name' => 'Qwen4 35B A3B GSQ-RCO'})
+    assert_equal 'Qwen4 35B A3B GSQ-RCO', Citron::Server.model_name('Qwen4.gguf', model)
+  end
+
+  def test_model_name_uses_basename_when_name_is_missing
+    model = Model.new({'general.basename' => 'Qwen4-35B-A3B'})
+    assert_equal 'Qwen4-35B-A3B', Citron::Server.model_name('derived-00001-of-00002.gguf', model)
+  end
+
+  def test_model_name_falls_back_to_shardless_file_name
+    model = Model.new({'general.architecture' => 'qwen4exp'})
+    assert_equal 'Qwen4-35B-A3B', Citron::Server.model_name('Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf', model)
+  end
+
   def test_rejects_bad_requests_before_streaming
     [{messages:[]},{messages:[{role:'user',content:7}]},{prompt:'x',max_tokens:0}].each do |data|
       status,body = request(data.merge(stream:true), data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions')

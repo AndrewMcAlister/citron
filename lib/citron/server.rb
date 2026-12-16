@@ -159,6 +159,35 @@ module Citron
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    PLACEHOLDER_MODEL_NAMES = %w[src source].freeze
+
+    # Some conversions leave general.name as their source-tree placeholder
+    # ("Src"). Serve the model's base name instead, taken from general.basename
+    # when present or from the file name (for example, Swift-Qwen4-35B-A3B ->
+    # Qwen4-35B-A3B).
+    def self.model_name(path, model)
+      metadata = model.metadata
+      %w[general.name general.basename].each do |key|
+        name = metadata[key]
+        next unless name.is_a?(String)
+        name = name.strip
+        return name unless name.empty? || PLACEHOLDER_MODEL_NAMES.include?(name.downcase)
+      end
+      base_model_name(path, metadata)
+    end
+
+    def self.base_model_name(path, metadata)
+      stem = File.basename(path, '.gguf').sub(/-\d{5}-of-\d{5}\z/, '')
+      family = metadata['general.architecture'].to_s.delete_suffix('exp')
+      segments = stem.split('-')
+      start = segments.index { |segment| segment.casecmp?(family) } unless family.empty?
+      name = segments[start..].take_while { |segment| !quant_segment?(segment) }.join('-') if start
+      name.nil? || name.empty? ? stem : name
+    end
+
+    def self.quant_segment?(segment)
+      segment.match?(/\A(?:UD|GSQ|BF16|F16|F32|FP8|I?Q\d)/i)
+    end
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -181,7 +210,7 @@ module Citron
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
-      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = self.class.model_name(path, @model)
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
