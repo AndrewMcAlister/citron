@@ -1,0 +1,104 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+
+// Q8_0-only gfx906 wave64 tiled projection for cols=2048 single projections.
+// Grid: x = ceil(rows/16), y = tokens/16. Each workgroup covers 16 rows by
+// 16 tokens; a lane owns 4 rows x 1 token (4 outputs).
+// K is staged in four-block (128-column) LDS chunks so each weight and
+// activation word is loaded once per workgroup. Q8 compact tiles are 272
+// words per 1024-weight tile (two tiles per 2048-column row).
+const uint MR=16u, MT=16u, KB=4u, WS=17u, XS=17u;
+const uint O_W=0u, O_WD=KB*8u*WS, O_X=O_WD+KB*WS, O_XD=O_X+KB*8u*XS;
+shared uint lds[O_XD+KB*XS];
+
+uint qw(uint token,uint block,uint off) {
+    return p.qx+(token*64u+block)*10u+off;
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    uint row_base=gl_WorkGroupID.x*MR;
+    uint token_base=gl_WorkGroupID.y*MT;
+    uint lr=lane&3u, lt=lane>>2;
+
+    // Lane mapping for loading chunks. 8 lanes cover j=0..7 of one token block.
+    uint lg=lane>>3, lj=lane&7u;
+    // Weight loader mapping: 4 lanes per row cover the four blocks in a chunk.
+    uint wrow=lane>>2, wb=lane&3u;
+    uint wr=row_base+wrow;
+    bool valid_row=wr<p.rows;
+
+    float af[4];
+    [[unroll]] for(uint i=0;i<4;i++) af[i]=0;
+
+    for(uint b0=0;b0<64u;b0+=KB) {
+        // ---- stage weights: codes and scales ----
+        uint plane=(b0+wb)>>5, b32=(b0+wb)&31u;
+        if(valid_row) {
+            uint base=p.a+((wr*2u+plane)*272u)+b32;
+            [[unroll]] for(uint j=0;j<8u;j++) lds[O_W+(wb*8u+j)*WS+wrow]=w[base+32u*j];
+            uint hw=w[p.a+(wr*2u+plane)*272u+256u+(b32>>1)];
+            uint hbits=(b32&1u)!=0 ? (hw>>16) : (hw&0xffffu);
+            lds[O_WD+wb*WS+wrow]=floatBitsToUint(unpackHalf2x16(hbits).x);
+        } else {
+            [[unroll]] for(uint j=0;j<8u;j++) lds[O_W+(wb*8u+j)*WS+wrow]=0u;
+            lds[O_WD+wb*WS+wrow]=floatBitsToUint(0.0);
+        }
+        // ---- stage activations: codes (8 lanes per block) and scales ----
+        [[unroll]] for(uint it=0;it<8u;it++) {
+            uint pair=it*8u+lg;
+            uint tok=pair>>2, blk=pair&3u;
+            uint gt=token_base+tok;
+            lds[O_X+(blk*8u+lj)*XS+tok]=w[qw(gt,b0+blk,1u+lj)];
+        }
+        // First 16 lanes each load four activation scales for one token.
+        if(lane<MT) {
+            [[unroll]] for(uint blk=0;blk<4u;blk++) {
+                uint gt=token_base+lane;
+                lds[O_XD+blk*XS+lane]=w[qw(gt,b0+blk,0u)];
+            }
+        }
+        barrier();
+
+        [[unroll]] for(uint blk=0;blk<4u;blk++) {
+            int ints[4];
+            [[unroll]] for(uint i=0;i<4;i++) ints[i]=0;
+            [[unroll]] for(uint j=0;j<8u;j++) {
+                uint w0=lds[O_W+(blk*8u+j)*WS+lr];
+                uint w1=lds[O_W+(blk*8u+j)*WS+lr+4u];
+                uint w2=lds[O_W+(blk*8u+j)*WS+lr+8u];
+                uint w3=lds[O_W+(blk*8u+j)*WS+lr+12u];
+                uint x0=lds[O_X+(blk*8u+j)*XS+lt];
+                ints[0]+=dotPacked4x8EXT(int(w0),int(x0));
+                ints[1]+=dotPacked4x8EXT(int(w1),int(x0));
+                ints[2]+=dotPacked4x8EXT(int(w2),int(x0));
+                ints[3]+=dotPacked4x8EXT(int(w3),int(x0));
+            }
+            float dw0=uintBitsToFloat(lds[O_WD+blk*WS+lr]);
+            float dw1=uintBitsToFloat(lds[O_WD+blk*WS+lr+4u]);
+            float dw2=uintBitsToFloat(lds[O_WD+blk*WS+lr+8u]);
+            float dw3=uintBitsToFloat(lds[O_WD+blk*WS+lr+12u]);
+            float dx0=uintBitsToFloat(lds[O_XD+blk*XS+lt]);
+            af[0]+=float(ints[0])*dw0*dx0;
+            af[1]+=float(ints[1])*dw1*dx0;
+            af[2]+=float(ints[2])*dw2*dx0;
+            af[3]+=float(ints[3])*dw3*dx0;
+        }
+        barrier();
+    }
+
+    [[unroll]] for(uint i=0;i<4u;i++) {
+        uint r=row_base+lr+4u*i;
+        uint tk=token_base+lt;
+        if(r<p.rows) {
+            float v=af[i];
+            if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+tk]);
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+tk*p.rows+r]);
+            w[p.outvec+tk*p.rows+r]=floatBitsToUint(v);
+        }
+    }
+}

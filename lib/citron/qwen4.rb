@@ -239,18 +239,24 @@ module Citron
 
     def prepare_prompt_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_tile = if @batch >= 512
-                       16
-                     elsif @batch >= 64
-                       4
-                     else
-                       1
-                     end
+      override = ENV['CITRON_EXPERT_TILE']
+      @expert_override = if override
+                           unless override.match?(/\A(?:1|4|8|16)\z/)
+                             raise ArgumentError, "invalid CITRON_EXPERT_TILE=#{override.inspect} (expected 1, 4, 8 or 16)"
+                           end
+                           override.to_i
+                         end
+      @expert_tile = @expert_override || (@batch >= 512 ? 16 : @batch >= 64 ? 4 : 1)
       # Round each expert's run up to a whole tile when ordering the jobs.
       # Each of the 256 experts may need up to tile-1 padding slots.
       @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
       if @batch >= 8 && meta('expert_count') == 256
-        @expert_order = @shared_scratch ? scratch_prefix(:order,@ordered_jobs) : reserve(@ordered_jobs)
+        order_words = @ordered_jobs
+        if @expert_override.nil? && @batch.between?(64,511)
+          segments = (jobs + 256 * 31) / 32
+          order_words = [order_words, segments + jobs].max
+        end
+        @expert_order = @shared_scratch ? scratch_prefix(:order,order_words) : reserve(order_words)
       end
       stride = 4 * meta('ssm.time_step_rank')
       @delta_coefficients ||= @shared_scratch ? scratch_prefix(:coefficients,@batch*stride) : reserve(@batch*stride)
@@ -656,12 +662,18 @@ module Citron
                   when 256 then [1,2,32] if (first & 1024) != 0
                   when 512 then [1,2,32] if (first & 512) != 0
                   when 2048 then [2,4,64]
-                  when 4096 then [4,2,64]
+                  when 4096 then [4,2,32]
                   end
           if panel
             blocks,rows,tokens = panel
-            projection = prompt_kernel("qwen4_panel#{blocks}_prompt",[first,second])
-            @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
+            name,formats,gy = "qwen4_panel#{blocks}_prompt",[first,second],@batch/tokens
+            if blocks==2 && first==TILES.fetch('Q8_0').first && second.zero? &&
+               args[3]==2048 && args[9]>=512 && (@batch%16).zero? &&
+               args[10,6].all?(&:zero?) && ENV['CITRON_Q8_PANEL']=='1'
+              name,formats,gy = 'qwen4_panel2_q8_prompt',nil,@batch/16
+            end
+            projection = prompt_kernel(name,formats)
+            @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,gy]
             return
           end
         end
@@ -677,15 +689,21 @@ module Citron
       end
       if @expert_order
         first, second = @variants.key(kernel)
-        segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
-                    args[6].zero? && args[7].zero? &&
-                    ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
-                     (args[3] == 512 && second.zero? && (first & 1536) == 512))
+        legacy_segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
+                           args[6].zero? && args[7].zero? &&
+                           ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
+                            (args[3] == 512 && second.zero? && (first & 1536) == 512))
+        compact_segment = @expert_override.nil? && @batch.between?(64,511) && groups.first.even? &&
+                          (first & 255) >= 32 && args[6].zero? && args[7].zero? &&
+                          ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
+                           (args[3] == 512 && second.zero? && (first & 1536) == 512))
+        segmented = legacy_segmented || compact_segment
+        segment_tile = compact_segment ? 32 : 64
         order = [args[10],segmented]
         jobs = @batch*args[14]
-        segments = (jobs+256*63)/64
+        segments = (jobs+256*(segment_tile-1))/segment_tile
         if args[13].zero? || @previous_order != order
-          sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
+          sort = segmented ? [38,args[10],@expert_order,jobs,segment_tile,segments] :
                              [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
           @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
           @previous_order = order
@@ -705,9 +723,9 @@ module Citron
         end
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
         groups_x = groups.first
-        if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&
+        if [8,16].include?(@expert_tile) && groups_x.even? && (first & 255) >= 32 &&
            (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
-          shader = 'qwen4_routed16_prompt'
+          shader = "qwen4_routed#{@expert_tile}_prompt"
           groups_x /= 2
         end
         kernel = prompt_kernel(shader,[first,second])

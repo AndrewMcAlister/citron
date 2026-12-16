@@ -2,6 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #ifndef GROUP_LANES
 #define GROUP_LANES 128
 #endif
@@ -13,8 +14,9 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 #include "tile_dot.glsl"
 
 vec2 reduce_pair(vec2 v,uint width) {
-    if(width==16) return subgroupClusteredAdd(v,16);
-    return subgroupClusteredAdd(v,32);
+    // Match tile_matvec's XOR tree so segmented expert output is bit-identical.
+    for(uint off=width/2;off>0;off/=2) v+=subgroupShuffleXor(v,off);
+    return v;
 }
 
 // The down projection has one 32-weight block per lane. Gate and up

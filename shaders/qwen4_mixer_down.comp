@@ -9,58 +9,80 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 #include "private_words.glsl"
 layout(push_constant) uniform Params { uint input_q, weight, packed_low, down; } p;
 
-// A group produces one Q8 block for eight tokens. The ninth group writes
-// the four unactivated injection gates to the residual path's normal stride.
 shared float activated[8][32];
+shared uint act[8*32*11];
+
+void inject_rows(uint lane, uint wave, uint first) {
+    uint row=256u+wave%4u;
+    uint t0=(wave/4u)*4u;
+    float sums[4];
+    [[unroll]] for(uint i=0;i<4;i++) sums[i]=0;
+    for(uint k=lane;k<256;k+=32) {
+        uint tile=p.weight+(row*8+k/32)*272;
+        float scale=unpackHalf2x16(private_words[tile+256+lane/2])[lane%2];
+        int codes[8];
+        [[unroll]] for(uint j=0;j<8;j++) codes[j]=int(private_words[tile+lane+j*32]);
+        [[unroll]] for(uint ti=0;ti<4;ti++) {
+            uint q=p.input_q+((first+t0+ti)*256+k)*10;
+            int dot=0;
+            [[unroll]] for(uint j=0;j<8;j++) dot+=dotPacked4x8EXT(codes[j],int(w[q+j+1]));
+            sums[ti]+=(uintBitsToFloat(w[q])*scale)*float(dot);
+        }
+    }
+    [[unroll]] for(uint ti=0;ti<4;ti++) {
+        float v=subgroupClusteredAdd(sums[ti],32);
+        if(lane==0) w[p.down+(first+t0+ti)*260+row]=floatBitsToUint(v);
+    }
+}
+
 void main() {
     uint tid=gl_LocalInvocationIndex, lane=tid%32, wave=tid/32;
     uint block=gl_WorkGroupID.x, first=gl_WorkGroupID.y*8;
-    bool inject=block==8;
-    uint row=block*32+(inject ? wave%4 : wave);
+    if(block==8) {
+        inject_rows(lane,wave,first);
+        return;
+    }
+    uint row=block*32+wave;
     vec4 sums[8];
     [[unroll]] for(uint t=0;t<8;t++) sums[t]=vec4(0);
-    for(uint k=lane;k<256;k+=32) {
-        // Q8_0 stores 32 quant blocks in a 272-word tile, eight tiles per row.
-        uint tile=p.weight+(row*8+k/32)*272;
+    for(uint iter=0;iter<8;iter++) {
+        uint kbase=iter*32;
+        uint gbase=p.input_q+((first+wave)*256+kbase)*10;
+        uint sbase=wave*352;
+        [[unroll]] for(uint ii=0;ii<10;ii++) {
+            uint pidx=ii*32+lane;
+            uint blk=pidx/10u, wd=pidx%10u;
+            act[sbase+blk*11u+wd]=w[gbase+pidx];
+        }
+        barrier();
+        uint tile=p.weight+(row*8+iter)*272;
         int codes[4][8];
         vec4 scales=vec4(0);
         [[unroll]] for(uint r=0;r<4;r++) {
-            if(inject && r!=0) break;
             uint at=tile+r*8*8*272;
             scales[r]=unpackHalf2x16(private_words[at+256+lane/2])[lane%2];
             [[unroll]] for(uint j=0;j<8;j++) codes[r][j]=int(private_words[at+lane+j*32]);
         }
         [[unroll]] for(uint t=0;t<8;t++) {
-            if(inject && t/4!=wave/4) continue;
-            uint q=p.input_q+((first+t)*256+k)*10;
+            uint sa=t*352+lane*11;
             ivec4 dots=ivec4(0);
             [[unroll]] for(uint j=0;j<8;j++) {
-                int x=int(w[q+j+1]);
-                [[unroll]] for(uint r=0;r<4;r++) {
-                    if(inject && r!=0) break;
-                    dots[r]+=dotPacked4x8EXT(codes[r][j],x);
-                }
+                int x=int(act[sa+j+1]);
+                [[unroll]] for(uint r=0;r<4;r++) dots[r]+=dotPacked4x8EXT(codes[r][j],x);
             }
-            sums[t]+=(uintBitsToFloat(w[q])*scales)*vec4(dots);
+            sums[t]+=(uintBitsToFloat(act[sa])*scales)*vec4(dots);
         }
+        barrier();
     }
     [[unroll]] for(uint t=0;t<8;t++) {
-        if(inject && t/4!=wave/4) continue;
         vec4 v=subgroupClusteredAdd(sums[t],32);
         if(lane==0) {
-            if(inject) {
-                w[p.down+(first+t)*260+row]=floatBitsToUint(v.x);
-            } else {
-                v*=0.25;
-                v*=1.0/(1.0+exp(-v));
-                [[unroll]] for(uint r=0;r<4;r++) activated[t][wave+r*8]=v[r];
-            }
+            v*=0.25;
+            v*=1.0/(1.0+exp(-v));
+            [[unroll]] for(uint r=0;r<4;r++) activated[t][wave+r*8]=v[r];
         }
     }
-    if(inject) return;
     barrier();
-
-    // Each lane now owns one of the 32 activated channels for its token.
     float x=activated[wave][lane];
     float scale=cluster_absmax(x,32)/127.0;
     int code=scale==0 ? 0 : int(roundEven(x/scale));
