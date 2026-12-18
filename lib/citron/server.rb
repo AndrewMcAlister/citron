@@ -203,8 +203,13 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil,
+                   dflash2_width: nil, dflash2_confidence: nil, dflash2_adaptive: nil, **sampling_options)
+      if draft.nil? && [dflash2_width, dflash2_confidence, dflash2_adaptive].any? { |value| !value.nil? }
+        raise ArgumentError, 'DFlash2 options require --draft'
+      end
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+      @dflash2_width, @dflash2_confidence, @dflash2_adaptive = dflash2_width, dflash2_confidence, dflash2_adaptive
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
@@ -230,7 +235,7 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /models /props /slots /health /tools /metrics].each do |prefix|
+      %w[/v1 /models /props /slots /health /tools /metrics /api /lmstudio-greeting].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -243,6 +248,9 @@ module Citron
       model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
       result = case route
                when '/health' then {status: 'ok'}
+               when '/lmstudio-greeting' then {status: 'ok'}
+               when '/api/v1/models' then lmstudio_models_v1
+               when '/api/v0/models' then lmstudio_models_v0
                when '/props' then properties
                when '/tools' then []
                when '/slots' then telemetry.slots
@@ -282,6 +290,26 @@ module Citron
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+    end
+
+    # LM Studio Code probes these native endpoints before falling back to the
+    # OpenAI-compatible /v1 API. Serve the model metadata it needs so the
+    # extension can use Citron as its engine.
+    def lmstudio_models_v1
+      {models: [{
+        key: @name, type: 'llm', publisher: 'local', architecture: @model.metadata['general.architecture'],
+        format: 'gguf', quantization: {name: 'Q4_K_M'}, max_context_length: @capacity,
+        loaded_instances: [{id: @name, config: {context_length: @capacity}}],
+        capabilities: {vision: false, trained_for_tool_use: true,
+                       reasoning: {allowed_options: Sampling::EFFORTS, default: @reasoning}}
+      }]}
+    end
+
+    def lmstudio_models_v0
+      {data: [{id: @name, type: 'llm', state: 'loaded', max_context_length: @capacity,
+               loaded_context_length: @capacity, capabilities: ['tool_use'],
+               quantization: 'Q4_K_M', arch: @model.metadata['general.architecture'],
+               publisher: 'local', compatibility_type: 'gguf'}]}
     end
 
     def telemetry
@@ -433,7 +461,9 @@ module Citron
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        dflash2_width: @dflash2_width, dflash2_confidence: @dflash2_confidence,
+                        dflash2_adaptive: @dflash2_adaptive) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub

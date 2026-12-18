@@ -29,7 +29,8 @@ module Citron
       @checkpoints = {}
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil,
+                 dflash2_width: nil, dflash2_confidence: nil, dflash2_adaptive: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
@@ -75,11 +76,20 @@ module Citron
       token = sampling.sample(row,rng)
       timings&.finish_prompt
       if @drafter
+        width = dflash2_width || 8
+        confidence = dflash2_confidence || 0.35
+        adaptive = dflash2_adaptive.nil? ? sampling.greedy_throughout? : dflash2_adaptive
+        raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2, 4, 8].include?(width)
+        raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0, 1)
+        raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.greedy_throughout?
         @drafter.inject(boundary,1,defer:true)
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+        adaptive = DFlash2::AdaptiveWindow.new if adaptive
+        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,width,sampling,rng,
+                       Random.new(seed ^ 0x85ebca6b),confidence,adaptive,&emit)
       else
+        if [dflash2_width, dflash2_confidence, dflash2_adaptive].any? { |value| !value.nil? }
+          raise ArgumentError, 'DFlash2 options require --draft'
+        end
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
           yield token

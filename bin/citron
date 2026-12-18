@@ -13,6 +13,7 @@ draft = nil
 langfix = false
 looped = nil
 generation_options = {}
+dflash2_options = {}
 request_defaults = {}
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
@@ -68,10 +69,12 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Stdin generation options'
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
-  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
-  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
-  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
+  opts.separator ''
+  opts.separator 'DFlash2 options (also allowed with --listen when --draft is set)'
+  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| dflash2_options[:dflash2_confidence] = v }
+  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| dflash2_options[:dflash2_width] = v }
+  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| dflash2_options[:dflash2_adaptive] = v }
 end
 begin
   parser.parse!
@@ -82,20 +85,27 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
+abort 'DFlash2 options require --draft' if dflash2_options.any? && !draft
+if (width = dflash2_options[:dflash2_width]) && ![2, 4, 8].include?(width)
+  abort '--dflash2-width must be 2, 4 or 8'
+end
+if (confidence = dflash2_options[:dflash2_confidence]) && !confidence.between?(0, 1)
+  abort '--dflash2-confidence must be between 0 and 1'
+end
 
 begin
   if listen
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **dflash2_options, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
+                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options, **dflash2_options)
   end
 rescue Interrupt
   exit 130
