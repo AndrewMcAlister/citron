@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'muse_glimmer'
 
 module Citron
   module Generation
@@ -8,33 +9,55 @@ module Citron
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
-      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
+      architecture = model.metadata['general.architecture']
+      sampling ||= Sampling.for_prompt(text, draft: draft, architecture: architecture, **sampling_options)
       capacity = context_size || 262_144
       validate_model(model, capacity)
+      validate_options(model, draft: draft, langfix: langfix, looped: looped)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
+      printer = if architecture == 'muse-glimmer'
+                  require_relative 'muse_chat'
+                  MuseChat::Printer.new(vocab)
+                end
       generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
-        STDOUT.write(Vocab.piece(vocab,id))
-        STDOUT.flush
+        if printer
+          printer.write(id)
+        else
+          STDOUT.write(Vocab.piece(vocab,id))
+          STDOUT.flush
+        end
       end
+      printer&.finish
     ensure
       Vocab.close(vocab) if vocab
     end
 
     def validate_model(model, capacity)
-      raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
-      maximum = model.metadata.fetch('qwen4exp.context_length')
+      architecture = model.metadata['general.architecture']
+      raise ArgumentError, 'expected a qwen4exp or muse-glimmer checkpoint' unless %w[qwen4exp muse-glimmer].include?(architecture)
+      maximum = model.metadata.fetch("#{architecture}.context_length")
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
+
+    def validate_options(model, draft: nil, langfix: false, looped: nil)
+      return unless model.metadata['general.architecture'] == 'muse-glimmer'
+      raise ArgumentError, '--langfix requires Qwen4' if langfix
+      raise ArgumentError, '--looped requires Qwen4' if looped
+      raise ArgumentError, '--draft is not supported for muse-glimmer' if draft
+    end
+
+    def muse?(model) = model.metadata['general.architecture'] == 'muse-glimmer'
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
+      validate_options(model, draft: draft, langfix: langfix, looped: looped)
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
@@ -50,12 +73,17 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
-      looped = Weights.loop_adapter(looped) if looped
-      if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+      if muse?(model)
+        batch = prefill_batch || MuseGlimmer.prefill_batch(ids.size, model: model, capacity: capacity, verifier: false)
+        ordinary_muse(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+        looped = Weights.loop_adapter(looped) if looped
+        if draft
+          speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        else
+          ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        end
       end
     end
 
@@ -86,6 +114,44 @@ module Citron
       graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: active.size+1 == groups.size) do |ctx, arena, device|
         warn device if active.empty?
         with_groups(groups, gpu_index, active + [[graph,ctx,arena]], &work)
+      end
+    end
+
+    def ordinary_muse(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index:, &emit)
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+      rng = Random.new(seed)
+      MuseGlimmerSession.open(model, capacity, gpu_index: gpu_index, candidates: candidates, sampling: sampling,
+                              batch: batch, prompt_tokens: ids.size-1) do |session|
+        warn session.device
+        ready = clock
+        warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
+        prompt_start = clock
+        session.prefill(ids[0...-1])
+        prefill_seconds = clock-prompt_start
+        row = session.step(ids.last)
+        prompt_eval_seconds = clock-prompt_start
+        id = sampling.sample(row,rng)
+        generated = 0
+        first = last = nil
+        loop do
+          break if Vocab.eog?(vocab,id)
+          yield id
+          sampling = sampling.after_token(id)
+          last = clock
+          first ||= last
+          generated += 1
+          break if generated == limit
+          row = session.step(id)
+          id = sampling.sample(row,rng)
+        end
+        warn 'generated %d tokens' % generated
+        if ids.size > 1
+          warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' %
+            [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds]
+        end
+        warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
+        warn 'first token %.3f s from ready' % (first-ready) if first
+        warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1
       end
     end
 

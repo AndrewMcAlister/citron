@@ -1,23 +1,35 @@
 module Citron
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
+    MUSE_EFFORTS = %w[low medium high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
+    MUSE_DEFAULT_EFFORT = 'xhigh'.freeze
     HISTORY = 64
-    attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
+    attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty, :reasoning
 
-    def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
+    def self.efforts(architecture = nil)
+      architecture == 'muse-glimmer' ? MUSE_EFFORTS : EFFORTS
+    end
+
+    def self.default_effort(architecture = nil)
+      architecture == 'muse-glimmer' ? MUSE_DEFAULT_EFFORT : DEFAULT_EFFORT
+    end
+
+    def self.for_prompt(text, raw_prompt: false, reasoning: nil, architecture: nil, **options)
       raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
-      reasoning ||= DEFAULT_EFFORT unless raw_prompt || text.start_with?('<|im_start|>')
-      new(reasoning: reasoning, **options)
+      prefixes = architecture == 'muse-glimmer' ? ['<|start|>', '<|begin_of_text|>'] : ['<|im_start|>']
+      reasoning ||= default_effort(architecture) unless raw_prompt || prefixes.any? { |p| text.start_with?(p) }
+      new(reasoning: reasoning, architecture: architecture, **options)
     end
 
     def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                   min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
-      raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
+                   min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0, architecture: nil)
+      @muse = architecture == 'muse-glimmer'
+      raise ArgumentError, 'unknown reasoning effort' if reasoning && !Sampling.efforts(architecture).include?(reasoning)
       @reasoning = reasoning
       @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
       @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
-      @top_k = Integer(top_k || 20)
+      @top_k = Integer(top_k || (@muse ? 64 : 20))
       @top_p = Float(top_p || (reasoning == 'off' ? 0.80 : 0.95))
       @min_p = min_p
       @presence_penalty = presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)
@@ -36,7 +48,7 @@ module Citron
     # Formatted chat begins generation just after <think> or </think>. For raw
     # input only an explicit opening token at the end enables the override.
     def for_generation(vocab, ids)
-      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature
+      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature || @muse
       return self unless ids.last == Vocab.tokens(vocab, '<think>').fetch(0)
       dup.start_thinking(self, Vocab.tokens(vocab, '</think>').fetch(0))
     end
@@ -85,6 +97,14 @@ module Citron
 
     def format_prompt(text)
       return text unless @reasoning
+      if @muse
+        require_relative 'muse_chat' unless defined?(Citron::MuseChat)
+        if text.start_with?('<|start|>', '<|begin_of_text|>')
+          strength = MuseChat::EFFORT_MAP.fetch(@reasoning)
+          return text.sub(/Reasoning strength: \d+\./, "Reasoning strength: #{strength}.")
+        end
+        return MuseChat.simple_prompt(text, effort: @reasoning)
+      end
       header = "<|im_start|>system\nReasoning effort is set to #{@reasoning}."
       if text.start_with?('<|im_start|>')
         # Keep user/system turns and any tool descriptions in the effort header.

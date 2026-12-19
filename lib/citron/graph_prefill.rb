@@ -35,7 +35,8 @@ module Citron
     # Address operands that refer to token-local scratch. Weights, causal state
     # and the K/V cache are shared. Recurrent updates replay in token order.
     TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
-                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 19 => [1,4], 18 => [1,2,3], 13 => [1,2,3,5], 15 => [1,3,5], 12 => [1,2] }.freeze
+                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 19 => [1,4], 18 => [1,2,3], 13 => [1,2,3,5], 15 => [1,3,5], 12 => [1,2],
+                   46 => [1,3,7], 47 => [1,3,4], 49 => [1,2,3] }.freeze
 
     def prompt_shader(kernel) = KERNELS.fetch(kernel) + '_prompt'
     def token_fields(op) = TOKEN_ARGS.fetch(op)
@@ -61,7 +62,7 @@ module Citron
           @prompt_dispatches << args
         elsif kernel == 1
           merge_kernel, heads, merge = ops.next
-          raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
+          raise 'expected tiled attention merge' unless merge_kernel.zero? && merge_attention_op?(merge.first)
           schedule_prompt_attention(groups, args, heads, merge)
         elsif kernel.zero? && args[0] == 1 && @batch >= 64
           convolve = args.dup
@@ -137,7 +138,7 @@ module Citron
     def prompt_op(kernel, groups, args, first, count)
       fields = case kernel
                when 0 then token_fields(args.first)
-               when 1 then [0,3,4,9]
+               when 1 then attention_fields
                when 2 then [0,1,2,4,5,6,7]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16

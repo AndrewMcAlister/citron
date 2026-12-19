@@ -3,6 +3,7 @@ require 'securerandom'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
+require_relative 'muse_chat'
 require_relative 'prompt_cache'
 
 module Citron
@@ -203,23 +204,34 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil,
+                   reasoning: nil, seed: draft ? 42 : 1, max_output_tokens: nil,
                    dflash2_width: nil, dflash2_confidence: nil, dflash2_adaptive: nil, **sampling_options)
       if draft.nil? && [dflash2_width, dflash2_confidence, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
+      @model = GGUF.new(path)
+      @architecture = @model.metadata['general.architecture']
+      @muse = @architecture == 'muse-glimmer'
+      @capacity = context_size
+      Generation.validate_model(@model, @capacity)
+      Generation.validate_options(@model, draft: draft, langfix: langfix, looped: looped)
+      reasoning ||= Sampling.default_effort(@architecture)
+      raise ArgumentError, 'unknown reasoning effort' unless Sampling.efforts(@architecture).include?(reasoning)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @dflash2_width, @dflash2_confidence, @dflash2_adaptive = dflash2_width, dflash2_confidence, dflash2_adaptive
       @sampling_options = sampling_options
-      @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
-      @model = GGUF.new(path)
-      @capacity = context_size
-      Generation.validate_model(@model, @capacity)
+      @defaults = Sampling.new(reasoning: reasoning, draft: draft, architecture: @architecture, **sampling_options)
       @name = self.class.model_name(path, @model)
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
-      @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
-      @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      if @muse
+        @muse_tokens = %w[<|start|> <|message|> <|eom|> <|eot|>].to_h do |token|
+          [token, Vocab.tokens(@vocab, token).last]
+        end
+      else
+        @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+        @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      end
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
       @slot = Mutex.new
       @telemetry = Telemetry.new(@capacity)
@@ -285,7 +297,7 @@ module Citron
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
-       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
+       chat_template_caps: {reasoning_effort_levels: Sampling.efforts(@architecture)},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
@@ -301,7 +313,7 @@ module Citron
         format: 'gguf', quantization: {name: 'Q4_K_M'}, max_context_length: @capacity,
         loaded_instances: [{id: @name, config: {context_length: @capacity}}],
         capabilities: {vision: false, trained_for_tool_use: true,
-                       reasoning: {allowed_options: Sampling::EFFORTS, default: @reasoning}}
+                       reasoning: {allowed_options: Sampling.efforts(@architecture), default: @reasoning}}
       }]}
     end
 
@@ -362,11 +374,20 @@ module Citron
         kwargs = data.fetch('chat_template_kwargs', {})
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
         effort = @reasoning
-        effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
+        if kwargs.key?('enable_thinking')
+          effort = if @muse
+                     kwargs['enable_thinking'] ? 'high' : 'low'
+                   else
+                     kwargs['enable_thinking'] ? 'high' : 'off'
+                   end
+        end
         effort = data['reasoning_effort'] if data['reasoning_effort']
       end
-      sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+      sampling = Sampling.new(reasoning: effort, draft: @draft, architecture: @architecture, **@sampling_options.merge(options))
+      conversation = if chat
+                       @muse ? MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) :
+                                Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'))
+                     end
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = Vocab.tokens(@vocab, text)
@@ -454,7 +475,123 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
+    def completion_usage(ids, timings)
+      {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
+       completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}
+    end
+
+    def run_completion_muse(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, &emit)
+      return run_raw_muse(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, &emit) unless conversation
+      tokens = @muse_tokens || {}
+      start_id, message_id, eom_id, eot_id = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |name| tokens[name] }
+      mode = :header
+      header = +''.b
+      tool = +''.b
+      output = nil
+      field = :content
+      calls = 0
+      open_output = lambda do |new_field|
+        output&.finish
+        field = new_field
+        output = Output.new(stops) { |s| yield field, s }
+      end
+      finish_tool = lambda do
+        body = tool.dup.force_encoding('UTF-8').scrub
+        if !body.empty? && (call = conversation.parse_call(body))
+          yield :tool_calls, [call.merge(index: calls)]
+          calls += 1
+        elsif !body.empty?
+          open_output.call(:content) unless output
+          throw :stop, 'stop' unless output.write(body)
+        end
+        tool = +''.b
+      end
+      reason = catch(:stop) do
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        dflash2_width: @dflash2_width, dflash2_confidence: @dflash2_confidence,
+                        dflash2_adaptive: @dflash2_adaptive) do |id|
+          timings.record_token
+          if id == start_id
+            header.clear if mode == :header
+          elsif id == message_id
+            raw = header.dup.force_encoding('UTF-8').scrub
+            name = raw[/\bto=([^\s<]+)/, 1]
+            header.clear
+            if name.nil?
+              open_output.call(:content)
+              throw :stop, 'stop' unless raw.empty? || output.write(raw)
+              mode = :body
+            elsif %w[self user commentary].include?(name)
+              open_output.call(name == 'self' ? :reasoning_content : :content)
+              mode = :body
+            else
+              tool = +''.b
+              mode = :tool
+            end
+          elsif id == eom_id || id == eot_id
+            if mode == :tool
+              finish_tool.call
+            else
+              if mode == :header && !header.empty?
+                raw = header.dup.force_encoding('UTF-8').scrub
+                unless raw.lstrip.start_with?('assistant', 'to=')
+                  open_output.call(:content) unless output
+                  throw :stop, 'stop' unless output.write(raw)
+                end
+              end
+              output&.finish
+              output = nil
+            end
+            mode = :header
+            header.clear
+            throw :stop, 'stop' if id == eot_id
+          elsif mode == :header
+            header << Vocab.piece(@vocab, id).b
+          elsif mode == :tool
+            tool << Vocab.piece(@vocab, id).b
+          else
+            throw :stop, 'stop' unless output.write(Vocab.piece(@vocab, id))
+          end
+        end
+        if mode == :tool
+          finish_tool.call
+        elsif mode == :header && !header.empty?
+          raw = header.dup.force_encoding('UTF-8').scrub
+          unless raw.lstrip.start_with?('assistant', 'to=')
+            open_output.call(:content) unless output
+            throw :stop, 'stop' unless output.write(raw)
+          end
+        end
+        output&.finish
+        if timings.predicted_n == limit
+          'length'
+        elsif calls.positive?
+          'tool_calls'
+        else
+          'stop'
+        end
+      end
+      [reason, completion_usage(ids, timings)]
+    end
+
+    def run_raw_muse(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, &emit)
+      field = thinking ? :reasoning_content : :content
+      output = Output.new(stops) { |s| yield field, s }
+      reason = catch(:stop) do
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        dflash2_width: @dflash2_width, dflash2_confidence: @dflash2_confidence,
+                        dflash2_adaptive: @dflash2_adaptive) do |id|
+          timings.record_token
+          throw :stop, 'stop' unless output.write(Vocab.piece(@vocab, id))
+        end
+        output.finish
+        timings.predicted_n == limit ? 'length' : 'stop'
+      end
+      [reason, completion_usage(ids, timings)]
+    end
+
     def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+      return run_completion_muse(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key) { |field,value| yield field,value } if @muse
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)

@@ -10,6 +10,8 @@ module Citron
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+      Generation.validate_options(model, draft: draft, langfix: langfix, looped: looped) if model.respond_to?(:metadata)
+      @muse = model.respond_to?(:metadata) && model.metadata['general.architecture'] == 'muse-glimmer'
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -107,19 +109,30 @@ module Citron
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      batch = if @muse
+                MuseGlimmer.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+              else
+                Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+              end
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
-      draft = DraftGraph.new(@draft,8,target:@model) if @draft
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
-        @target = target
-        draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
+      if @muse
+        MuseGlimmerSession.open(@model,@capacity,gpu_index:@gpu_index,candidates:candidates,sampling:sampling,
+                                batch:batch,lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+          @target = target
+        end
+      else
+        draft = DraftGraph.new(@draft,8,target:@model) if @draft
+        Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
+                           taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
+                           lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+          @target = target
+          draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
+        end
       end
       @configuration = key
     end

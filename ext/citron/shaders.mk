@@ -17,10 +17,26 @@ build/iq-tables: ext/citron/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | bu
 build/iq-tables.bin: build/iq-tables
 	$< > $@
 
-all: build/attention_tile.spv
+all: build/attention_tile.spv build/muse_attention.spv
 
 build/attention_tile.spv: shaders/attention_tile.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/decode.spv
+
+build/decode.spv: shaders/decode.comp shaders/wave_sum64.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/decode_prompt.spv build/muse_attention_prompt.spv
+
+build/decode_prompt.spv: shaders/decode.comp shaders/wave_sum64.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
+
+build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
 all: build/tile_matvec.spv
 

@@ -1,0 +1,116 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Muse attention: one workgroup owns four query heads sharing one K/V head
+// for a split of the key range. Online softmax accumulates value sums in
+// registers; op49 merges the split partials and applies the output gate.
+layout(local_size_x=128) in;
+layout(binding=0, std430) buffer Arena { uint w[]; };
+#ifdef PROMPT
+struct TokenParams {
+    uint q,k,v,partial,pos,dim,kvheads,repeat_heads,window,mask,splits;
+    uint pad[5];
+};
+layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
+layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
+uint token;
+#define p parameters[schedule.start + token]
+#else
+layout(push_constant) uniform Params {
+    uint q,k,v,partial,pos,dim,kvheads,repeat_heads,window,mask,splits;
+} p;
+#endif
+float readf(uint at) { return uintBitsToFloat(w[at]); }
+void putf(uint at, float x) { w[at]=floatBitsToUint(x); }
+shared vec4 query[128];
+shared vec4 scores[16];
+shared vec4 running[3]; // maximum, denominator, rescale of the previous maximum
+
+float cached(uint cache,uint slot,uint kvhead,uint channel,uint blocks_per_head) {
+    uint blocks=p.kvheads*blocks_per_head;
+    uint at=cache+(slot*blocks+kvhead*blocks_per_head+channel/32)*9;
+    float scale=unpackHalf2x16(w[at]).x;
+    int packed=int(w[at+1+(channel%32)/4]);
+    return scale*float(bitfieldExtract(packed,int(channel%4)*8,8));
+}
+
+void execute_token() {
+    uint dim=p.dim, lane=gl_LocalInvocationID.x;
+    uint heads=p.kvheads*p.repeat_heads;
+    uint groups_per_kv=p.repeat_heads/4;
+    uint z=gl_WorkGroupID.z;
+    uint kvhead=z/groups_per_kv;
+    uint head_base=kvhead*p.repeat_heads+(z%groups_per_kv)*4;
+    uint split=gl_WorkGroupID.x, splits=p.splits;
+    uint blocks_per_head=dim/32;
+    if(lane<dim)
+        query[lane]=vec4(readf(p.q+(head_base+0)*dim+lane),readf(p.q+(head_base+1)*dim+lane),
+                         readf(p.q+(head_base+2)*dim+lane),readf(p.q+(head_base+3)*dim+lane));
+    if(lane==0) { running[0]=vec4(-1.0/0.0); running[1]=vec4(0); running[2]=vec4(0); }
+    barrier();
+    uint posq=w[p.pos];
+    uint first_key=p.window>0 && posq+1>p.window ? posq-p.window+1 : 0;
+    uint last_key=posq;
+    uint first_tile=first_key/16, last_tile=last_key/16;
+    uint total_tiles=last_tile-first_tile+1;
+    uint per_split=(total_tiles+splits-1)/splits;
+    uint begin=first_tile+split*per_split;
+    uint end=min(last_tile+1,begin+per_split);
+    uint stride=dim+2;
+    if(begin>=last_tile+1) {
+        if(lane==0) for(uint h=0;h<4;h++) {
+            uint at=p.partial+((split*heads+head_base+h)*stride);
+            putf(at+dim,-1.0/0.0); putf(at+dim+1,0.0);
+        }
+        return;
+    }
+    vec4 acc=vec4(0);
+    float kq_scale=inversesqrt(float(dim));
+    for(uint tile=begin;tile<end;tile++) {
+        uint base_pos=tile*16, c=lane/8, sublane=lane%8;
+        uint pos=base_pos+c;
+        bool valid=pos>=first_key && pos<=last_key;
+        vec4 dot=vec4(0);
+        if(valid) {
+            uint slot=p.mask!=0 ? (pos&p.mask) : pos;
+            for(uint ch=sublane;ch<dim;ch+=8) {
+                float key=cached(p.k,slot,kvhead,ch,blocks_per_head);
+                dot+=key*query[ch];
+            }
+        }
+        vec4 red=subgroupClusteredAdd(dot,8)*kq_scale;
+        if(sublane==0) scores[c]=valid ? red : vec4(-1.0/0.0);
+        barrier();
+        if(lane<16) {
+            vec4 s=scores[lane];
+            vec4 old=running[0];
+            vec4 tile_max=subgroupClusteredMax(s,16);
+            vec4 nm=max(old,tile_max);
+            vec4 f=exp(s-nm);
+            scores[lane]=f;
+            vec4 tile_sum=subgroupClusteredAdd(f,16);
+            if(lane==0) {
+                vec4 rescale=exp(old-nm);
+                running[0]=nm;
+                running[1]=running[1]*rescale+tile_sum;
+                running[2]=rescale;
+            }
+        }
+        barrier();
+        acc*=running[2];
+        for(uint i=0;i<16;i++) {
+            uint posi=base_pos+i;
+            if(posi<first_key || posi>last_key) continue;
+            uint slot=p.mask!=0 ? (posi&p.mask) : posi;
+            float value=cached(p.v,slot,kvhead,lane,blocks_per_head);
+            acc=fma(scores[i],vec4(value),acc);
+        }
+        barrier();
+    }
+    for(uint h=0;h<4;h++) {
+        uint at=p.partial+((split*heads+head_base+h)*stride);
+        if(lane<dim) putf(at+lane,acc[h]);
+        if(lane==0) { putf(at+dim,running[0][h]); putf(at+dim+1,running[1][h]); }
+    }
+}
+
+#include "token_dispatch.glsl"

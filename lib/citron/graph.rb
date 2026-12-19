@@ -26,6 +26,7 @@ module Citron
       @prompt_kernels = {}
       @quantized = {}
       @weights = @owner&.weights || {}
+      @layers = layers
       @dispatches = []
       @zero = []
       @kv_layout = []
@@ -35,10 +36,10 @@ module Citron
       @capacity = capacity
       @position = alloc(1)
       @input = alloc(input_width)
-      @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
+      @output = layers.reduce(prepare_input(@input)) { |x, layer| build_layer(x, layer) }
       @output_size = input_width
       if logits
-        @output_size = model.tensors.fetch('output.weight').dims.last
+        @output_size = model.tensors.fetch('output.weight').dims.drop(1).reduce(1, :*)
         @layer = nil
         @output = output_projection(head_input(@output))
         select_output(greedy)
@@ -244,6 +245,9 @@ module Citron
       @output_size = 1
     end
 
+    def prepare_input(x) = x
+    def head_input(x) = x
+    def prepare_prompt_workspace; end
     def record_input_transform(ctx,width); end
     def record_aux_outputs(ctx,width); end
     def relocate_extra_schedules(resolve); end
@@ -257,6 +261,8 @@ module Citron
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
+    def attention_fields = [0,3,4,9]
+    def merge_attention_op?(op) = [7,13].include?(op)
 
     def bits(x) = [x].pack('e').unpack1('L<')
 
@@ -340,9 +346,9 @@ module Citron
       @dispatches << [kernel, groups, args + Array.new(16 - args.size, 0)]
     end
 
-    def norm(x, name, dim, heads = 1)
+    def norm(x, name, dim, heads = 1, eps: @eps)
       out = alloc(dim * heads)
-      record(0, heads, 0, x, weight(name + '.weight').first, out, dim, @eps)
+      record(0, heads, 0, x, weight(name + '.weight').first, out, dim, eps)
       out
     end
 
