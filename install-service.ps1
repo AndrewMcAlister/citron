@@ -12,11 +12,16 @@
 # device order under LocalSystem can differ from the interactive desktop session
 # (for example, an integrated GPU may appear before a discrete card).
 #
+# The service display name and description include the model name reported by
+# the model metadata (for example, "Citron server - Muse-Glimmer-1.5-30B").
+# Pass -ModelName to override the detected name.
+#
 # Requires Administrator; the script re-launches itself elevated.
 param(
     [string] $ServiceName      = 'citron',
     [string] $InstallDir       = '',
     [string] $Model            = 'D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf',
+    [string] $ModelName        = '',
     [string] $HostAddress      = '127.0.0.1',
     [int]    $Port             = 8080,
     [int]    $ContextSize      = 65536,
@@ -91,6 +96,31 @@ function Invoke-Nssm {
     return $stdout.TrimEnd()
 }
 
+function Get-CitronModelName {
+    param([string] $ModelPath, [string] $Directory, [string] $RubyPath)
+    $rubyCode = "require 'citron/gguf'; require 'citron/server'; " +
+        "path = ARGV.fetch(0); model = Citron::GGUF.new(path); " +
+        "puts Citron::Server.model_name(path, model)"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $RubyPath
+    $psi.WorkingDirectory = $Directory
+    $psi.Arguments = "-Ilib -e $(ConvertTo-QuotedArgument $rubyCode) -- $(ConvertTo-QuotedArgument $ModelPath)"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "could not read model name from $ModelPath (exit $($process.ExitCode)): $($stderr.Trim())"
+    }
+    $name = $stdout.Trim()
+    if (-not $name) { throw "model metadata did not provide a name for $ModelPath" }
+    return $name
+}
+
 # --- ruby
 if (-not $Ruby) {
     $Ruby = Find-Tool 'ruby' @(
@@ -128,6 +158,7 @@ if (-not $admin) {
         '-Ruby', "`"$Ruby`"", '-Nssm', "`"$Nssm`"",
         '-HealthTimeoutSec', $HealthTimeoutSec
     )
+    if ($ModelName) { $argList += @('-ModelName', "`"$ModelName`"") }
     Write-Host 'asking for Administrator rights ...' -ForegroundColor Cyan
     $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $argList
     exit $p.ExitCode
@@ -146,9 +177,14 @@ trap {
 $listen = if ($HostAddress -match ':') { "[$HostAddress]:$Port" } else { "${HostAddress}:$Port" }
 $gpuArgument = if ($GpuIndex -ge 0) { " --gpu $GpuIndex" } else { '' }
 $appParameters = "bin/citron --listen `"$listen`" --model `"$Model`" --context-size $ContextSize$gpuArgument"
-$displayName = if ($ServiceName -eq 'citron') { 'Citron server' } else { "Citron server ($ServiceName)" }
+if (-not $ModelName) {
+    $ModelName = Get-CitronModelName -ModelPath $Model -Directory $InstallDir -RubyPath $Ruby
+}
+$displayName = "Citron server - $ModelName"
+$description = "Citron OpenAI-compatible server for $ModelName on $listen"
 Write-Host "service   : $ServiceName"
 Write-Host "model     : $Model"
+Write-Host "name      : $ModelName"
 Write-Host "listen    : $listen"
 Write-Host "gpu       : $(if ($GpuIndex -ge 0) { $GpuIndex } else { 'auto' })"
 Write-Host "arguments : $appParameters"
@@ -167,7 +203,7 @@ if ($svc) {
 Write-Host "registering $ServiceName ..."
 Invoke-Nssm @('install', $ServiceName, $Ruby) | Out-Null
 Invoke-Nssm @('set', $ServiceName, 'DisplayName', $displayName) | Out-Null
-Invoke-Nssm @('set', $ServiceName, 'Description', "Citron OpenAI-compatible server on $listen") | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'Description', $description) | Out-Null
 Invoke-Nssm @('set', $ServiceName, 'AppDirectory', $InstallDir) | Out-Null
 Invoke-Nssm @('set', $ServiceName, 'AppParameters', $appParameters) | Out-Null
 Invoke-Nssm @('set', $ServiceName, 'Start', 'SERVICE_AUTO_START') | Out-Null
@@ -210,7 +246,7 @@ if (-not $ready) {
 }
 
 Write-Host ''
-Write-Host "service   : $ServiceName ($((Get-Service -Name $ServiceName).Status), automatic)" -ForegroundColor Green
+Write-Host "service   : $displayName ($ServiceName, $((Get-Service -Name $ServiceName).Status), automatic)" -ForegroundColor Green
 Write-Host "endpoint  : http://${probeHost}:$Port/"
 Write-Host "logs      : $logDir"
 Write-Host ''

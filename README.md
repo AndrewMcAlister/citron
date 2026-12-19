@@ -76,7 +76,7 @@ Citron exposes llama.cpp-compatible live counters for dashboards such as `AI_Mon
 
 ### Windows service
 
-`install-service.ps1` registers Citron with NSSM as an automatic Windows service named `citron`, starts it on boot, restarts it on failure, and writes logs to `logs\citron.out.log` and `logs\citron.err.log`. The defaults launch the current 64K model on `127.0.0.1:8080` and auto-select the preferred Radeon GPU; override `-Model`, `-ContextSize`, `-GpuIndex`, `-Port`, or `-ServiceName` as needed. Prefer the default GPU auto-selection: the Vulkan device order under LocalSystem can differ from the desktop session, so an explicit index that targets a discrete GPU on the desktop may target an integrated GPU in the service.
+`install-service.ps1` registers Citron with NSSM as an automatic Windows service named `citron`, starts it on boot, restarts it on failure, and writes logs to `logs\citron.out.log` and `logs\citron.err.log`. The service display name and description include the model name from the GGUF metadata, for example `Citron server - Muse-Glimmer-1.5-30B`; override the detected name with `-ModelName` if needed. The defaults launch the current 64K model on `127.0.0.1:8080` and auto-select the preferred Radeon GPU; override `-Model`, `-ContextSize`, `-GpuIndex`, `-Port`, or `-ServiceName` as needed. Prefer the default GPU auto-selection: the Vulkan device order under LocalSystem can differ from the desktop session, so an explicit index that targets a discrete GPU on the desktop may target an integrated GPU in the service.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install-service.ps1
