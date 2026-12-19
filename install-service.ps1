@@ -50,6 +50,47 @@ function Find-Tool {
     return $null
 }
 
+# Windows PowerShell 5.1 mangles nested quotes when calling native tools, which
+# strips the quotes NSSM needs inside AppParameters for paths containing spaces.
+function ConvertTo-QuotedArgument {
+    param([string] $Value)
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $quoted = '"'
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { $backslashes++; continue }
+        if ($ch -eq '"') {
+            $quoted += ('\' * (2 * $backslashes + 1)) + '"'
+            $backslashes = 0
+            continue
+        }
+        if ($backslashes -gt 0) { $quoted += ('\' * $backslashes); $backslashes = 0 }
+        $quoted += $ch
+    }
+    if ($backslashes -gt 0) { $quoted += ('\' * (2 * $backslashes)) }
+    return $quoted + '"'
+}
+
+function Invoke-Nssm {
+    param([string[]] $Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Nssm
+    $psi.Arguments = (($Arguments | ForEach-Object { ConvertTo-QuotedArgument $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        $detail = ($stderr + $stdout).Trim()
+        throw "nssm $($Arguments[0]) failed (exit $($process.ExitCode)): $detail"
+    }
+    return $stdout.TrimEnd()
+}
+
 # --- ruby
 if (-not $Ruby) {
     $Ruby = Find-Tool 'ruby' @(
@@ -105,6 +146,7 @@ trap {
 $listen = if ($HostAddress -match ':') { "[$HostAddress]:$Port" } else { "${HostAddress}:$Port" }
 $gpuArgument = if ($GpuIndex -ge 0) { " --gpu $GpuIndex" } else { '' }
 $appParameters = "bin/citron --listen `"$listen`" --model `"$Model`" --context-size $ContextSize$gpuArgument"
+$displayName = if ($ServiceName -eq 'citron') { 'Citron server' } else { "Citron server ($ServiceName)" }
 Write-Host "service   : $ServiceName"
 Write-Host "model     : $Model"
 Write-Host "listen    : $listen"
@@ -118,27 +160,27 @@ if ($svc) {
         Stop-Service -Name $ServiceName -Force
         $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
     }
-    & $Nssm remove $ServiceName confirm | Out-Null
+    Invoke-Nssm @('remove', $ServiceName, 'confirm') | Out-Null
     Start-Sleep -Seconds 1
 }
 
 Write-Host "registering $ServiceName ..."
-& $Nssm install $ServiceName $Ruby | Out-Null
-& $Nssm set $ServiceName DisplayName            'Citron server' | Out-Null
-& $Nssm set $ServiceName Description            "Citron OpenAI-compatible server on $listen" | Out-Null
-& $Nssm set $ServiceName AppDirectory           $InstallDir | Out-Null
-& $Nssm set $ServiceName AppParameters          $appParameters | Out-Null
-& $Nssm set $ServiceName Start                  SERVICE_AUTO_START | Out-Null
-& $Nssm set $ServiceName ObjectName             LocalSystem | Out-Null
-& $Nssm set $ServiceName AppStdout              (Join-Path $logDir 'citron.out.log') | Out-Null
-& $Nssm set $ServiceName AppStderr              (Join-Path $logDir 'citron.err.log') | Out-Null
-& $Nssm set $ServiceName AppRotateFiles         1 | Out-Null
-& $Nssm set $ServiceName AppRotateOnline        1 | Out-Null
-& $Nssm set $ServiceName AppRotateBytes         10485760 | Out-Null
-& $Nssm set $ServiceName AppExit Default        Restart | Out-Null
-& $Nssm set $ServiceName AppRestartDelay        5000 | Out-Null
-& $Nssm set $ServiceName AppThrottle            5000 | Out-Null
-& $Nssm set $ServiceName AppStopMethodConsole   20000 | Out-Null
+Invoke-Nssm @('install', $ServiceName, $Ruby) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'DisplayName', $displayName) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'Description', "Citron OpenAI-compatible server on $listen") | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppDirectory', $InstallDir) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppParameters', $appParameters) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'Start', 'SERVICE_AUTO_START') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'ObjectName', 'LocalSystem') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppStdout', (Join-Path $logDir 'citron.out.log')) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppStderr', (Join-Path $logDir 'citron.err.log')) | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppRotateFiles', '1') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppRotateOnline', '1') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppRotateBytes', '10485760') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppExit', 'Default', 'Restart') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppRestartDelay', '5000') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppThrottle', '5000') | Out-Null
+Invoke-Nssm @('set', $ServiceName, 'AppStopMethodConsole', '20000') | Out-Null
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
 
 Write-Host "starting $ServiceName ..."
