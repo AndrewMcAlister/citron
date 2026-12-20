@@ -58,6 +58,23 @@ module Citron
       @post_eps = bits(1.0e-8)
       raise 'expected 128-wide Muse attention' unless @dim == 128 && @heads == 32 && @kvheads == 2
       super(model, layers, capacity, batch: batch, **kwargs)
+      # The prompt schedule was built from op 0/47 dispatches in decode.comp.
+      # Decode runs those two width-wide vector ops on a dedicated wide kernel
+      # loaded after all variants and prompt kernels, keeping their indices.
+      @norm_kernel = KERNELS.size + @variants.size + @prompt_kernels.size
+      @dispatches.each do |entry|
+        entry[0] = @norm_kernel if entry[0].zero? && [0,47].include?(entry[2].first)
+      end
+    end
+
+    def extra_kernels = ['muse_norm']
+
+    def dispatch_label(i)
+      entry = @dispatches[i]
+      if entry[0] == @norm_kernel
+        return entry[2].first == 47 ? 'muse_post_norm_add' : 'muse_norm'
+      end
+      super
     end
 
     def write_penalty_history(arena, history, ids)

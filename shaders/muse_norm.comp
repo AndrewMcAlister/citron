@@ -1,0 +1,69 @@
+#version 460
+// Wide RMSNorm and post-norm residual add for single-token Muse decode.
+// One 1024-thread workgroup coalesces the whole 6656-wide vector into shared
+// memory, hiding the global-memory latency that stalls decode.comp's 64-lane
+// ops. The reduction itself keeps decode.comp's exact summation order (64
+// strided 104-term partials plus its 64-entry shared tree) so decode matches
+// the prompt path bit-for-bit; all 1024 threads then do the output pass.
+#define MUSE_EMB 6656
+layout(local_size_x = 1024) in;
+layout(binding = 0, std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
+
+shared float cache[MUSE_EMB];
+shared float scratch[64];
+uint lane = gl_LocalInvocationID.x;
+uint row = gl_WorkGroupID.x;
+
+float readf(uint at) { return uintBitsToFloat(w[at]); }
+void put(uint at, float x) { w[at] = floatBitsToUint(x); }
+
+float sum_old_order(uint dim) {
+    if (lane < 64) {
+        // Unroll eight terms so independent shared loads overlap; the
+        // additions still run in the original ascending-t order.
+        float ss = 0;
+        uint t = lane;
+        for (; t + 448 < dim; t += 512) {
+            float x0 = cache[t], x1 = cache[t + 64], x2 = cache[t + 128], x3 = cache[t + 192];
+            float x4 = cache[t + 256], x5 = cache[t + 320], x6 = cache[t + 384], x7 = cache[t + 448];
+            ss += x0 * x0; ss += x1 * x1; ss += x2 * x2; ss += x3 * x3;
+            ss += x4 * x4; ss += x5 * x5; ss += x6 * x6; ss += x7 * x7;
+        }
+        for (; t < dim; t += 64) { float x = cache[t]; ss += x * x; }
+        scratch[lane] = ss;
+    }
+    barrier();
+    for (uint s = 32; s > 0; s /= 2) {
+        if (lane < s) scratch[lane] += scratch[lane + s];
+        barrier();
+    }
+    return scratch[0];
+}
+
+// Same layout and arithmetic as decode.comp op 0: out = RMSNorm(x) * weight.
+void norm() {
+    uint base = p.a + row * p.d;
+    for (uint t = lane; t < p.d; t += 1024) cache[t] = readf(base + t);
+    barrier();
+    float inv = inversesqrt(sum_old_order(p.d) / float(p.d) + uintBitsToFloat(p.e));
+    for (uint t = lane; t < p.d; t += 1024) {
+        float x = cache[t] * inv;
+        if (p.b != 0) x *= readf(p.b + row * p.f + t);
+        put(p.c + row * p.d + t, x);
+    }
+}
+
+// Same layout and arithmetic as decode.comp op 47: out = residual + RMSNorm(input) * weight.
+void post_norm_add() {
+    for (uint t = lane; t < p.e; t += 1024) cache[t] = readf(p.a + t);
+    barrier();
+    float inv = inversesqrt(sum_old_order(p.e) / float(p.e) + uintBitsToFloat(p.f));
+    for (uint t = lane; t < p.e; t += 1024)
+        put(p.d + t, readf(p.c + t) + cache[t] * inv * readf(p.b + t));
+}
+
+void main() {
+    if (p.op == 0) norm();
+    else if (p.op == 47) post_norm_add();
+}

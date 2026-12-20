@@ -111,6 +111,10 @@ module Citron
           end
           arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params if @prompt_params
         end
+        extra_kernels.each do |name|
+          code = File.binread(shader_path(name))
+          Compute.check(Compute.add_kernel(ctx, code, code.bytesize))
+        end
         upload_extra_parameters(arena)
         unless @owner
           File.open(@model.path, 'rb') do |io|
@@ -256,6 +260,7 @@ module Citron
     def record_extra_schedules(ctx, previous, readback); end
     def attention_workspace(stride, slots) = reserve(stride*slots)
     def variant_loader(_shader) = :add_variant
+    def extra_kernels = []
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []

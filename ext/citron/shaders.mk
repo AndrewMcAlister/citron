@@ -48,6 +48,11 @@ all: build/prepare.spv
 build/prepare.spv: shaders/prepare.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
+all: build/muse_norm.spv
+
+build/muse_norm.spv: shaders/muse_norm.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
 all: build/attention_tile_prompt.spv build/prepare_prompt.spv
 
 build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
