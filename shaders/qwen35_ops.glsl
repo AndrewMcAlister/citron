@@ -3,6 +3,29 @@
 // wide-vector ops unroll eight strided terms so independent loads overlap;
 // every sum keeps the original ascending order, so decode and prompt replay
 // stay bit-identical.
+// Permute token/slot jobs by expert once, before the gate/up and down
+// projections. Every job writes its original output row. Runs in one 64-lane
+// workgroup on the decode scratch table, like the Qwen4 prompt expert order.
+void order_experts() {
+    for(uint i=lane;i<256;i+=64) sort_id[i]=0;
+    if(p.d>1) for(uint i=lane;i<p.e;i+=64) w[p.b+i]=0xffffffffu;
+    memoryBarrierBuffer();
+    barrier();
+    for(uint job=lane;job<p.c;job+=64)
+        atomicAdd(sort_id[w[p.a+job]],1);
+    barrier();
+    if(lane==0) {
+        uint offset=0;
+        for(uint i=0;i<256;i++) {
+            uint count=sort_id[i]; sort_id[i]=offset; offset+=(count+p.d-1)/p.d*p.d;
+        }
+    }
+    barrier();
+    for(uint job=lane;job<p.c;job+=64) {
+        uint dest=atomicAdd(sort_id[w[p.a+job]],1);
+        w[p.b+dest]=job;
+    }
+}
 void qwen35_norm() {
     uint base=p.a+row*p.d;
     float ss=0;
@@ -83,6 +106,7 @@ void qwen35_combine() {
     put(p.d+idx,v);
 }
 void qwen35_op() {
+    if(p.op==37) { order_experts(); return; }
     if(p.op==0) { qwen35_norm(); return; }
     if(p.op==8) { qwen35_route(); return; }
     if(p.op==21) { qwen35_router(); return; }

@@ -5,6 +5,16 @@ module Citron
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
     SPACING = 8192
+    # The Qwen3.5/3.6 template drops earlier assistant reasoning on every user
+    # turn, rewriting history a few tokens before the previous prompt ended.
+    # Attention rows roll back, but the DeltaNet conv/state can only rewind to a
+    # saved chunk boundary, so an 8192 grid re-prefills the whole chat. One
+    # chunk here costs ~65 MB of host state and bounds the loss to 256 tokens.
+    QWEN35MOE_SPACING = 256
+    # Keep this much of the early grid on the qwen35moe cache: another chat
+    # shares the frozen system prompt and diverges near its end, while the same
+    # chat continues from the tail, so the middle of a long history goes first.
+    QWEN35MOE_HEAD = 4096
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
@@ -13,6 +23,7 @@ module Citron
       Generation.validate_options(model, draft: draft, langfix: langfix, looped: looped) if model.respond_to?(:metadata)
       @muse = model.respond_to?(:metadata) && model.metadata['general.architecture'] == 'muse-glimmer'
       @qwen35moe = model.respond_to?(:metadata) && model.metadata['general.architecture'] == 'qwen35moe'
+      @spacing = @qwen35moe ? QWEN35MOE_SPACING : SPACING
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -52,7 +63,7 @@ module Citron
       @drafter&.flush_injection
       while @target.position < boundary
         pos = @target.position
-        stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        stop = [boundary, (pos / @spacing + 1) * @spacing].min
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -211,11 +222,14 @@ module Citron
     end
 
     def checkpoint(position)
-      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
+      @checkpoints.delete_if { |n,_| n % @spacing != 0 }
       bytes = state_bytes
       return if bytes > @budget
-      @checkpoints.shift while !@checkpoints.empty? &&
+      while !@checkpoints.empty? &&
         (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
+        @checkpoints.delete((@qwen35moe && @checkpoints.keys.find { |n| n > QWEN35MOE_HEAD }) ||
+                            @checkpoints.keys.first)
+      end
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
     end

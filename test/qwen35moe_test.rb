@@ -94,6 +94,55 @@ class Qwen35MoeTest < Minitest::Test
     assert_equal 4096, params[13]
   end
 
+  def with_expert_tile(value)
+    previous = ENV['CITRON_EXPERT_TILE']
+    value.nil? ? ENV.delete('CITRON_EXPERT_TILE') : ENV['CITRON_EXPERT_TILE'] = value
+    yield
+  ensure
+    previous.nil? ? ENV.delete('CITRON_EXPERT_TILE') : ENV['CITRON_EXPERT_TILE'] = previous
+  end
+
+  def prompt_schedule(graph)
+    kernels = graph.instance_variable_get(:@prompt_kernels)
+    names = kernels.to_h { |key,id| [id, key.first] }
+    [graph.instance_variable_get(:@prompt_dispatches), names]
+  end
+
+  def test_prompt_experts_group_jobs_by_expert
+    with_expert_tile(nil) do
+      graph = Citron::Qwen35Moe.new(model, 0...4, 4096, batch: 32)
+      prompt, names = prompt_schedule(graph)
+      order = graph.instance_variable_get(:@expert_order)
+      assert_equal 524, graph.instance_variable_get(:@ordered_jobs)
+      grouped = prompt.select { |kernel,_,_,_| names[kernel] == 'qwen35_expert_tile4' }
+      assert_equal 8, grouped.size
+      # One ordering per layer builds the table shared by gate/up and down.
+      sorts = prompt.select { |kernel,params,_,_| kernel.zero? && params.unpack1('L') == 37 }
+      assert_equal 4, sorts.size
+      sorts.each do |_,params,groups,count|
+        op,ids,target,jobs,tile,ordered = params.unpack('L6')
+        assert_equal [37,order,256,4,524], [op,target,jobs,tile,ordered]
+        assert ids.positive?
+        assert_equal [1,1], [groups,count]
+      end
+      gate, down = grouped.first(2)
+      assert_equal [[128,1],131], [gate[2],gate[3]]
+      assert_equal [[512,1],131], [down[2],down[3]]
+      # Gate/up reads token inputs; down reads the per-slot quantized hidden state.
+      assert_equal [8,0,order], gate[1].unpack('L16').values_at(14,13,15)
+      assert_equal [8,1,order], down[1].unpack('L16').values_at(14,13,15)
+    end
+  end
+
+  def test_expert_grouping_falls_back_to_the_tile_prompt_path
+    with_expert_tile('1') do
+      graph = Citron::Qwen35Moe.new(model, 0...4, 4096, batch: 32)
+      prompt, names = prompt_schedule(graph)
+      assert_equal 35, prompt.count { |kernel,_,_,_| names[kernel] == 'qwen35_tile_prompt' }
+      assert_equal 0, prompt.count { |kernel,params,_,_| kernel.zero? && params.unpack1('L') == 37 }
+    end
+  end
+
   def test_head_graph_norms_before_output
     head = Citron::Qwen35Moe.new(model, [], 4096, logits: true, greedy: false, candidates: 1, batch: 1)
     ops = head.instance_variable_get(:@dispatches)

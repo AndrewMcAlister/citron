@@ -12,7 +12,7 @@ module Citron
         shader = @prompt_kernels.key(kernel)&.first
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
-                   20=>'convolution state'}.fetch(params.unpack1('L'),'other')
+                   20=>'convolution state',37=>'expert order'}.fetch(params.unpack1('L'),'other')
                 elsif %w[decode_qwen4_prompt decode_qwen4_prompt_strided].include?(shader)
                   address = params.unpack1('L')
                   op = @shared_opcodes&.[](address) || params_buffer.unpack1('L',offset:(address-base/16)*64)

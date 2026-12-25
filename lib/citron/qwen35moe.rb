@@ -107,10 +107,44 @@ module Citron
        @strides.fetch(conv), @strides.fetch(alpha), @strides.fetch(beta), @strides.fetch(core), eps, 0]
     end
 
+    # Routed experts are grouped by expert before the prompt gate/up and down
+    # projections, so one weight tile serves every token routed to it. The order
+    # table is built on the device by op 37 and shared by both projections.
+    def prepare_prompt_workspace
+      override = ENV['CITRON_EXPERT_TILE']
+      @expert_override = if override
+                           unless override.match?(/\A(?:1|4|8)\z/)
+                             raise ArgumentError, "invalid CITRON_EXPERT_TILE=#{override.inspect} (expected 1, 4 or 8)"
+                           end
+                           override.to_i
+                         end
+      @expert_tile = @expert_override || (@batch >= 64 ? 8 : @batch >= 8 ? 4 : 1)
+      return if @expert_tile == 1
+      jobs = @batch * meta('expert_used_count')
+      # Round each expert's run up to a whole tile when ordering the jobs.
+      @ordered_jobs = (jobs + meta('expert_count')*(@expert_tile-1)) / @expert_tile * @expert_tile
+      @expert_order = reserve(@ordered_jobs)
+      @previous_order = nil
+    end
+
     # Prompt projections share one weight tile across eight tokens, including
-    # the expert matrices, through the qwen35 tile variant.
+    # the expert matrices, through the qwen35 tile variant. Grouped experts
+    # instead dispatch the generic tile kernel, which reads the order table.
     def schedule_projection(kernel, groups, args)
       formats = @variants.key(kernel)
+      if @expert_tile.to_i > 1 && (formats.first & 256) != 0
+        ids = args[10]
+        if @previous_order != ids
+          sort = [37,ids,@expert_order,@batch*args[14],@expert_tile,@ordered_jobs]
+          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+          @previous_order = ids
+        end
+        params = args.dup
+        params[15] = @expert_order
+        grouped = prompt_kernel("qwen35_expert_tile#{@expert_tile}",formats)
+        @prompt_dispatches << [grouped,params.pack('L16'),[groups.first,1],@ordered_jobs/@expert_tile]
+        return
+      end
       tile = @batch % 8 == 0 ? 8 : 1
       kernel = prompt_kernel('qwen35_tile_prompt', formats) if tile == 8
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch / tile]

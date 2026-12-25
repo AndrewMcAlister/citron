@@ -59,6 +59,19 @@ class PromptCacheTest < Minitest::Test
     cache.close
   end
 
+  class FakeModel
+    def initialize(architecture) = @architecture = architecture
+    def metadata = { 'general.architecture' => @architecture }
+  end
+
+  def with_qwen35_cache(ram_mib: 8192)
+    cache = Citron::PromptCache.new(FakeModel.new('qwen35moe'),nil,32768,sessions:4,ram_mib:ram_mib)
+    open = ->(*args, **kwargs, &ready) { ready.call(Target.new) }
+    Citron::Qwen35MoeSession.stub(:open, open) { yield cache }
+  ensure
+    cache&.close
+  end
+
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
@@ -83,6 +96,41 @@ class PromptCacheTest < Minitest::Test
       assert_equal 8192,warm(cache,edit)
       assert_equal edit.size-1,warm(cache,edit)
       assert_equal 0,warm(cache,edit,reuse:false)
+    end
+  end
+
+  def test_qwen35moe_new_user_turn_reuses_the_shared_prefix
+    with_qwen35_cache do |cache|
+      ids = (0...1000).to_a
+      assert_equal 0,warm(cache,ids)
+      # The chat template drops earlier reasoning on a user turn, so the new
+      # prompt diverges shortly before the previous prompt ended.
+      edit = ids[0...700] + [2000,2001,2002]
+      assert_equal 512,warm(cache,edit)
+      assert_equal edit.size-1,warm(cache,edit)
+    end
+  end
+
+  def test_qwen35moe_checkpoint_grid_restores_at_the_shared_prefix
+    with_qwen35_cache do |cache|
+      ids = (0...300).to_a
+      assert_equal 0,warm(cache,ids)
+      edit = ids[0...280] + [9]
+      assert_equal 256,warm(cache,edit)
+      assert_equal edit.size-1,warm(cache,edit)
+    end
+  end
+
+  def test_qwen35moe_long_history_keeps_the_early_grid_for_another_chat
+    with_qwen35_cache do |cache|
+      ids = (0...9000).to_a
+      assert_equal 0,warm(cache,ids)
+      assert_equal 512,warm(cache,ids[0...600] + [2000,2001])
+    end
+    with_qwen35_cache do |cache|
+      ids = (0...9000).to_a
+      assert_equal 0,warm(cache,ids)
+      assert_equal 8448,warm(cache,ids[0...8600] + [9])
     end
   end
 
