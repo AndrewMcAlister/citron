@@ -1,0 +1,82 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Qwen35 DeltaNet update. One 64-lane workgroup owns two adjacent value rows
+// and keeps their 128-key state in registers for every token of the batch, so
+// prefill writes the state once instead of once per token. The contractions
+// keep the scalar kernel's accumulation order (two key columns per lane, then
+// a 32/16/8/4/2/1 lane tree) so decode and prompt replay agree.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint x, alpha, beta, dt_bias, decay_weight, state, result,
+         kh, vh, batch, x_stride, alpha_stride, beta_stride, result_stride, eps, unused;
+} p;
+uint lane=gl_LocalInvocationIndex;
+shared float float_tree[64];
+shared vec2 pair_tree[64];
+
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+vec2 read_pair(uint i,uint stride) { return uintBitsToFloat(uvec2(w[i],w[i+stride])); }
+void put(uint i,float v) { w[i]=floatBitsToUint(v); }
+float sigmoid(float x) { return 1.0/(1.0+exp(-x)); }
+
+float reduce64(float v) {
+    if(gl_SubgroupSize==32) {
+        float_tree[lane]=v;
+        barrier();
+        v=float_tree[lane%32]+float_tree[32+lane%32];
+        barrier();
+    } else {
+        v+=subgroupShuffleXor(v,32);
+    }
+    v+=subgroupShuffleXor(v,16);
+    v+=subgroupShuffleXor(v,8);
+    v+=subgroupShuffleXor(v,4);
+    v+=subgroupShuffleXor(v,2);
+    return v+subgroupShuffleXor(v,1);
+}
+vec2 reduce64(vec2 v) {
+    if(gl_SubgroupSize==32) {
+        pair_tree[lane]=v;
+        barrier();
+        v=pair_tree[lane%32]+pair_tree[32+lane%32];
+        barrier();
+    } else {
+        v+=subgroupShuffleXor(v,32);
+    }
+    v+=subgroupShuffleXor(v,16);
+    v+=subgroupShuffleXor(v,8);
+    v+=subgroupShuffleXor(v,4);
+    v+=subgroupShuffleXor(v,2);
+    return v+subgroupShuffleXor(v,1);
+}
+
+void main() {
+    uint row=gl_WorkGroupID.x*2, head=row/128;
+    uint at=p.state+row*128+lane;
+    vec2 s0=read_pair(at,128), s1=read_pair(at+64,128);
+    float decay_weight=readf(p.decay_weight+head), dt=readf(p.dt_bias+head);
+    for(uint t=0;t<p.batch;t++) {
+        uint conv=p.x+t*p.x_stride;
+        uint q=conv+(head%p.kh)*128+lane, k=q+128*p.kh;
+        vec2 qv=read_pair(q,64), kv=read_pair(k,64);
+        float qscale=inversesqrt(reduce64(qv.x*qv.x+qv.y*qv.y)+uintBitsToFloat(p.eps))*inversesqrt(128.0);
+        float kscale=inversesqrt(reduce64(kv.x*kv.x+kv.y*kv.y)+uintBitsToFloat(p.eps));
+        float a=readf(p.alpha+t*p.alpha_stride+head)+dt;
+        float decay=exp(decay_weight*(max(a,0.0)+log(1.0+exp(-abs(a)))));
+        float beta=sigmoid(readf(p.beta+t*p.beta_stride+head));
+        vec2 val=read_pair(conv+256*p.kh+row,1);
+        vec2 pred=s0*decay*kv.x*kscale+s1*decay*kv.y*kscale;
+        vec2 err=(val-reduce64(pred))*beta;
+        s0=s0*decay+err*kv.x*kscale;
+        s1=s1*decay+err*kv.y*kscale;
+        vec2 outval=reduce64(s0*qv.x*qscale+s1*qv.y*qscale);
+        if(lane==0) {
+            uint o=p.result+t*p.result_stride+row;
+            put(o,outval.x); put(o+1,outval.y);
+        }
+    }
+    put(at,s0.x); put(at+128,s0.y); put(at+64,s1.x); put(at+192,s1.y);
+}

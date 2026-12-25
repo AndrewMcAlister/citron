@@ -25,6 +25,7 @@ module Citron
     def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0, architecture: nil)
       @muse = architecture == 'muse-glimmer'
+      @qwen35moe = architecture == 'qwen35moe'
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !Sampling.efforts(architecture).include?(reasoning)
       @reasoning = reasoning
       @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
@@ -97,6 +98,7 @@ module Citron
 
     def format_prompt(text)
       return text unless @reasoning
+      return qwen35moe_prompt(text) if @qwen35moe
       if @muse
         require_relative 'muse_chat' unless defined?(Citron::MuseChat)
         if text.start_with?('<|start|>', '<|begin_of_text|>')
@@ -117,6 +119,19 @@ module Citron
         text = header + "<|im_end|>\n<|im_start|>user\n" + text + "<|im_end|>\n"
       end
       text + "<|im_start|>assistant\n<think>" + (@reasoning == 'off' ? '</think>' : '')
+    end
+
+    # Qwen3.5/3.6 ChatML: no reasoning-effort system header, and a complete
+    # empty think block when thinking is disabled.
+    def qwen35moe_prompt(text)
+      if text.start_with?('<|im_start|>')
+        text = text.sub(/<\|im_start\|>assistant\n(?:<think>\s*(?:<\/think>\s*)?)?\z/, '')
+        raise ArgumentError, 'reasoning expects a complete chat turn or an empty assistant prefix' unless text.rstrip.end_with?('<|im_end|>')
+        text = text.rstrip + "\n"
+      else
+        text = "<|im_start|>user\n" + text + "<|im_end|>\n"
+      end
+      text + "<|im_start|>assistant\n" + (@reasoning == 'off' ? "<think>\n\n</think>\n\n" : "<think>\n")
     end
   end
 end

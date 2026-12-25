@@ -34,7 +34,7 @@ module Citron
 
     # Address operands that refer to token-local scratch. Weights, causal state
     # and the K/V cache are shared. Recurrent updates replay in token order.
-    TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
+    TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3], 4 => [1,2,3],
                    5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 19 => [1,4], 18 => [1,2,3], 13 => [1,2,3,5], 15 => [1,3,5], 12 => [1,2],
                    46 => [1,3,7], 47 => [1,3,4], 49 => [1,2,3] }.freeze
 

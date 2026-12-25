@@ -1,6 +1,6 @@
 # MI50 final settings
 
-Date: 2026-12-18 (local)
+Date: 2026-12-18 (local); Citron service updated 2026-12-25
 
 ## GPU / PowerPlay
 
@@ -29,28 +29,59 @@ hotspot max 99 °C, memory max ~79–80 °C, no GPU errors.
 
 ## Citron
 
-- Windows service: `citron`, NSSM, automatic start; `D:\citron`
+- Windows service: `citron-qwen-fable`, NSSM, automatic start; `D:\citron`
+  (display name `Citron server - Qwen3.6 14B A3B FableVibes Hf`)
 - Service parameters:
-  `bin/citron --listen 127.0.0.1:8080 --model D:\Models\Swift-Qwen4-35B-A3B-Q4_K_M\Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf --context-size 65536`
+  `bin/citron --listen 127.0.0.1:8080 --model D:\Models\Qwen3.6-14B-A3B-FableVibes-Q4_K_M\Qwen3.6-14B-A3B-FableVibes-Q4_K_M.gguf --context-size 65536`
+- API model alias: `Qwen3.6 14B A3B FableVibes Hf`; reasoning efforts
+  `off, low, high, xhigh` (default `high`); thinking shows up as
+  `reasoning_content`, a request with `"reasoning_effort": "off"` returns the
+  answer directly.
+- Model: Qwen3.6-14B-A3B-FableVibes Q4_K_M (7.9 GB, `qwen35moe` architecture;
+  hybrid attention + gated DeltaNet, 90-expert MoE per layer).
+- Previous services, still installed but never start on their own:
+  - `citron-qwen` — Qwen4-35B-A3B (`Swift-Qwen4-35B-A3B-Q4_K_M`), stopped,
+    Manual start. Only one of the two can own port 8080 at a time; to switch
+    back, stop `citron-qwen-fable` and start `citron-qwen` (or set the new one to
+    Manual first).
+  - `citron-qwen-uncen` — the Qwen4 uncensored service; removed 2026-12-25.
+- Deploy/replace script: `build\deploy-fable.ps1` (self-elevating; removes
+  `citron-qwen-uncen`, sets `citron-qwen` to Manual, installs and starts
+  `citron-qwen-fable`, then waits for `/health`).
 - Ordinary decoding; DFlash2 is disabled.
 - DFlash2 tuning flags are accepted in `--listen` mode (local server patch), but
   DFlash2 was measured slower under sampled agent workloads and is not enabled.
 - Local compatibility endpoints were added for LM Studio Code:
   `/lmstudio-greeting`, `/api/v1/models`, `/api/v0/models`.
 
+Measured with the profile above (8192 context, same 202-token prompt, greedy,
+alternating runs):
+
+| model | file | decode | prefill |
+|---|---:|---:|---:|
+| Qwen3.6-14B-A3B FableVibes Q4_K_M | 7.9 GB | 85–88 tok/s | 210–230 tok/s |
+| Qwen4-35B-A3B Q4_K_M | 33 GB | 73 tok/s | 231 tok/s |
+
+The FableVibes model uses about 8.6 GB of VRAM at the 65536 context, so it fits
+comfortably next to other GPU work where Qwen4 filled most of the card.
+
 ## Pithagoras / pi
 
 - Portal: `http://127.0.0.1:4100` (currently running from `D:\pithagoras`)
 - Provider: `Citron` → `http://127.0.0.1:8080/v1`
 - API: `openai-completions`
-- Model: `Qwen4-35B-A3B`
+- Model: `Qwen3.6 14B A3B FableVibes Hf` (was `Qwen4-35B-A3B` until 2026-12-25)
 - Context: 65,536
-- Pithagoras defaults: provider `Citron`, model `Qwen4-35B-A3B`
+- Pithagoras defaults: provider `Citron`, model `Qwen3.6 14B A3B FableVibes Hf`
+- The `Qwen4-35B-A3B` entry stays in `models.json` so selecting it works again
+  after starting the `citron-qwen` service in place of `citron-qwen-fable`.
 - Files changed:
   - `C:\Users\AndrewBot\.pi\agent\models.json`
   - `C:\Users\AndrewBot\.pi\agent\settings.json`
   - `D:\pithagoras\data\portal.db` settings provider/model
-- Backups: `C:\Users\AndrewBot\.pi\agent\backups-20261218-195920`
+- Backups: `C:\Users\AndrewBot\.pi\agent\backups-20261218-195920` (Qwen4 setup),
+  `C:\Users\AndrewBot\.pi\agent\backups-20261225-113348` (before the FableVibes
+  switch; contains `models.json`, `settings.json` and `portal.db`)
 
 Start after reboot: `D:\pithagoras\start-pithagoras.cmd`
 

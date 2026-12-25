@@ -1,6 +1,7 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
 require_relative 'muse_glimmer'
+require_relative 'qwen35moe'
 
 module Citron
   module Generation
@@ -39,19 +40,21 @@ module Citron
 
     def validate_model(model, capacity)
       architecture = model.metadata['general.architecture']
-      raise ArgumentError, 'expected a qwen4exp or muse-glimmer checkpoint' unless %w[qwen4exp muse-glimmer].include?(architecture)
+      raise ArgumentError, 'expected a qwen4exp, muse-glimmer or qwen35moe checkpoint' unless %w[qwen4exp muse-glimmer qwen35moe].include?(architecture)
       maximum = model.metadata.fetch("#{architecture}.context_length")
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
     def validate_options(model, draft: nil, langfix: false, looped: nil)
-      return unless model.metadata['general.architecture'] == 'muse-glimmer'
+      architecture = model.metadata['general.architecture']
+      return if architecture == 'qwen4exp'
       raise ArgumentError, '--langfix requires Qwen4' if langfix
       raise ArgumentError, '--looped requires Qwen4' if looped
-      raise ArgumentError, '--draft is not supported for muse-glimmer' if draft
+      raise ArgumentError, "--draft is not supported for #{architecture}" if draft
     end
 
     def muse?(model) = model.metadata['general.architecture'] == 'muse-glimmer'
+    def qwen35moe?(model) = model.metadata['general.architecture'] == 'qwen35moe'
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
@@ -75,7 +78,12 @@ module Citron
       limit = [limit || capacity, available].min
       if muse?(model)
         batch = prefill_batch || MuseGlimmer.prefill_batch(ids.size, model: model, capacity: capacity, verifier: false)
-        ordinary_muse(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index, &emit)
+        ordinary_session(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index,
+                         session_class: MuseGlimmerSession, &emit)
+      elsif qwen35moe?(model)
+        batch = prefill_batch || Qwen35Moe.prefill_batch(ids.size, model: model, capacity: capacity, verifier: false)
+        ordinary_session(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index,
+                         session_class: Qwen35MoeSession, &emit)
       else
         batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
         looped = Weights.loop_adapter(looped) if looped
@@ -117,11 +125,11 @@ module Citron
       end
     end
 
-    def ordinary_muse(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index:, &emit)
+    def ordinary_session(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index:, session_class:, &emit)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       rng = Random.new(seed)
-      MuseGlimmerSession.open(model, capacity, gpu_index: gpu_index, candidates: candidates, sampling: sampling,
-                              batch: batch, prompt_tokens: ids.size-1) do |session|
+      session_class.open(model, capacity, gpu_index: gpu_index, candidates: candidates, sampling: sampling,
+                         batch: batch, prompt_tokens: ids.size-1) do |session|
         warn session.device
         ready = clock
         warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]

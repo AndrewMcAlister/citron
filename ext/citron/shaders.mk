@@ -69,6 +69,11 @@ build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shader
 build/tile_prompt.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -O $< -o $@
 
+all: build/qwen35_tile_prompt.spv
+
+build/qwen35_tile_prompt.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN35_EXPERT -DTOKEN_TILE=8 -O $< -o $@
+
 build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl
 
 all: build/prompt_attention.spv
@@ -80,6 +85,11 @@ all: build/decode_qwen4.spv
 
 build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4 -O $< -o $@
+
+all: build/decode_qwen35.spv
+
+build/decode_qwen35.spv: shaders/decode.comp shaders/qwen35_ops.glsl shaders/wave_sum64.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN35 -O $< -o $@
 
 all: build/qwen4_attention.spv
 
@@ -93,6 +103,16 @@ build/decode_qwen4_prompt.spv: shaders/decode.comp shaders/qwen4_ops.glsl shader
 
 build/qwen4_attention_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -DPROMPT -O $< -o $@
+
+all: build/decode_qwen35_prompt.spv
+
+build/decode_qwen35_prompt.spv: shaders/decode.comp shaders/qwen35_ops.glsl shaders/wave_sum64.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN35 -DPROMPT -O $< -o $@
+
+all: build/qwen35_delta.spv
+
+build/qwen35_delta.spv: shaders/qwen35_delta.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 all: build/qwen4_expert_prompt.spv
 

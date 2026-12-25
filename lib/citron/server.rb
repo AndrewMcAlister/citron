@@ -386,7 +386,8 @@ module Citron
       sampling = Sampling.new(reasoning: effort, draft: @draft, architecture: @architecture, **@sampling_options.merge(options))
       conversation = if chat
                        @muse ? MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) :
-                                Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'))
+                                Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'),
+                                         architecture: @architecture)
                      end
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?

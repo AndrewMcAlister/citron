@@ -22,6 +22,12 @@ brief 87–93 tok/s peaks, edge 72–73 °C, hotspot max 99 °C, memory max abou
 79–80 °C. That performance/temperature result depends on the workload, cooling
 and ambient temperature.
 
+The service running since 2026-12-25 is `citron-qwen-fable`
+(Qwen3.6-14B-A3B-FableVibes Q4_K_M), which measures **85–88 tok/s decode** and
+210–230 tok/s prefill with the same profile while using about 8.6 GB of VRAM
+instead of most of the card. `citron-qwen` (Qwen4-35B-A3B) remains installed,
+stopped and set to Manual.
+
 Files:
 
 - `V420-1050mV-1800MHz-MCLK1180.pp_table` — final profile  

@@ -2,7 +2,7 @@
 #define SUM64_TYPE float
 #endif
 SUM64_TYPE sum64(SUM64_TYPE x) {
-#ifdef QWEN4
+#if defined(QWEN4) || defined(QWEN35)
     // Match the shared-memory reduction tree, including the first pair 32
     // lanes apart. RADV can schedule the 64 invocations in one or two waves.
     if(gl_SubgroupSize>=32) {

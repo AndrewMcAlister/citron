@@ -17,6 +17,58 @@ layout(binding=7,std430) readonly buffer TargetHead { uint head_words[]; };
 #ifndef TOKEN_TILE
 #define TOKEN_TILE 1
 #endif
+#ifdef QWEN35_EXPERT
+// The qwen35 prompt variant merges TOKEN_TILE prompt tokens into one weight
+// tile: dense rows share one quantized weight block across the tile, while an
+// expert row reads every token's own expert slot (and therefore its own
+// expert ID and job row).
+void main() {
+    uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint token=(group%gl_NumWorkGroups.y)*TOKEN_TILE;
+    uint width=32;
+    uint lane=gl_LocalInvocationID.x%width;
+    uint row=(128/width)*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/width;
+    bool expert=(first_format&256u)!=0;
+    uint slot=expert ? gl_WorkGroupID.z : 0;
+    uint blocks=p.cols/32;
+    vec2 sum[TOKEN_TILE];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
+    for(uint i=lane;i<blocks;i+=width) {
+        uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
+        QuantBlock fixed_a,fixed_b;
+        if(!expert) {
+            if((first_format&255u)>=32) load_quant_block(p.a,(first_format&255u)-32,index,fixed_a);
+            if(second_format>=32) load_quant_block(p.b,second_format-32,index,fixed_b);
+        }
+        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+            uint job=(token+t)*p.used+slot;
+            uint expert_id=expert ? w[p.ids+job] : 0;
+            uint first=p.a+(expert ? expert_id*p.first_stride : 0);
+            uint second=p.b+(expert ? expert_id*p.second_stride : 0);
+            uint input_row=expert && p.slot_input!=0 ? job : token+t;
+            xbase=p.x+input_row*p.cols;
+            uint q=p.qx+(input_row*blocks+col/32)*10;
+            float scale=uintBitsToFloat(w[q]);
+            if(!expert && (first_format&255u)>=32) sum[t].x+=quant_dot(fixed_a,(first_format&255u)-32,q,scale);
+            else sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
+            if(second_format>=32 && !expert) sum[t].y+=quant_dot(fixed_b,second_format-32,q,scale);
+            else if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
+        }
+    }
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+        uint job=(token+t)*p.used+slot;
+        uint output_row=expert ? job : token+t;
+        vec2 value=sum[t];
+        [[unroll]] for(uint off=width/2;off>0;off/=2) value+=subgroupShuffleXor(value,off);
+        if(lane==0) {
+            if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
+            float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
+            w[p.outvec+output_row*p.rows+row]=floatBitsToUint(v);
+        }
+    }
+}
+#else
 void main() {
     // Adjacent workgroups reuse one weight tile across prompt tokens.
     uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
@@ -125,3 +177,5 @@ void main() {
         }
     }
 }
+#endif
+

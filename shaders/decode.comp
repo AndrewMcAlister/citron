@@ -1,8 +1,10 @@
 #version 450
-#ifdef QWEN4
+#if defined(QWEN4) || defined(QWEN35)
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#ifdef QWEN4
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 #endif
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
@@ -437,10 +439,16 @@ void argmax() {
 #ifdef QWEN4
 #include "qwen4_ops.glsl"
 #endif
+#ifdef QWEN35
+#include "qwen35_ops.glsl"
+#endif
 void execute_token() {
 #ifdef QWEN4
     if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
     if(p.op>=21) { qwen4_op(); return; }
+#endif
+#ifdef QWEN35
+    if(p.op==0 || p.op==8 || (p.op>=21 && p.op<46)) { qwen35_op(); return; }
 #endif
     switch(p.op) {
     case 0: norm(); break;
